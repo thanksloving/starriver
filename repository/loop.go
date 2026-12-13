@@ -1,13 +1,13 @@
 package repository
 
 import (
-	"context"
 	"fmt"
+	"maps"
 	"reflect"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
-	"github.com/thanksloving/starriver/internal/core"
+
 	"github.com/thanksloving/starriver/registry"
 )
 
@@ -19,8 +19,8 @@ type (
 	loopParam struct {
 		Items        []interface{}          `json:"items"`
 		PipelineConf starriver.PipelineConf `json:"pipeline_conf"`
-		ItemKey      string                 `json:"item_key"`       // the key to store the current item in the sub-pipeline's data context
-		IndexKey     string                 `json:"index_key"`      // the key to store the current index in the sub-pipeline's data context
+		ItemKey      string                 `json:"item_key"`  // the key to store the current item in the sub-pipeline's data context
+		IndexKey     string                 `json:"index_key"` // the key to store the current index in the sub-pipeline's data context
 		InputData    map[string]interface{} `json:"input_data"`
 		MaxLoop      int                    `json:"max_loop"`       // safeguard against infinite loops if items is too large
 		BreakOnError bool                   `json:"break_if_error"` // break loop if sub-pipeline fails
@@ -89,63 +89,59 @@ func (l *loopComponent) ParameterNew() interface{} {
 	}
 }
 
-func (l *loopComponent) Execute(dataContext starriver.DataContext, param interface{}) starriver.Response {
+func (l *loopComponent) Execute(dc starriver.DataContext, param interface{}) starriver.Response {
 	p := param.(*loopParam)
-	
-	if p.ItemKey == "" {
-		p.ItemKey = "loop_item"
+	if p.Items == nil || len(p.PipelineConf.Pipeline) == 0 {
+		return helper.NewErrorResponse(fmt.Errorf("Loop requires Items and PipelineConf"))
 	}
-	if p.IndexKey == "" {
-		p.IndexKey = "loop_index"
+	if p.MaxLoop < 0 {
+		return helper.NewErrorResponse(fmt.Errorf("MaxLoop cannot be negative"))
 	}
-
-	results := make([]map[string]interface{}, 0, len(p.Items))
-	
-	for i, item := range p.Items {
-		if p.MaxLoop > 0 && i >= p.MaxLoop {
-			dataContext.Warnf("loop reached max_loop limit: %d", p.MaxLoop)
-			break
+	itemKey, indexKey := p.ItemKey, p.IndexKey
+	if itemKey == "" {
+		itemKey = "loop_item"
+	}
+	if indexKey == "" {
+		indexKey = "loop_index"
+	}
+	if itemKey == indexKey {
+		return helper.NewErrorResponse(fmt.Errorf("ItemKey and IndexKey must be different"))
+	}
+	limit := len(p.Items)
+	if p.MaxLoop > 0 && p.MaxLoop < limit {
+		limit = p.MaxLoop
+	}
+	checkpoint, err := loadChild(dc, l.ID())
+	if err != nil {
+		return helper.NewErrorResponse(err)
+	}
+	results := make([]map[string]any, 0, limit)
+	if checkpoint != nil {
+		if len(checkpoint.Results) >= limit {
+			return helper.NewErrorResponse(fmt.Errorf("loop checkpoint outside current items"))
 		}
-
-		select {
-		case <-dataContext.Done():
-			return helper.NewErrorResponse(dataContext.Err())
-		default:
-		}
-
-		// Create a new input data map for this iteration, including the item and index
-		iterData := make(map[string]interface{})
-		for k, v := range p.InputData {
-			iterData[k] = v
-		}
-		iterData[p.ItemKey] = item
-		iterData[p.IndexKey] = i
-
-		// Build and run the sub-pipeline for this iteration
-		subPipeline, err := core.BuildPipeline(p.PipelineConf, starriver.PipelineStatusInit, make(map[string]starriver.TaskStatus))
+		results = append(results, checkpoint.Results...)
+	}
+	for i := len(results); i < limit; i++ {
+		input := make(map[string]any, len(p.InputData)+2)
+		maps.Copy(input, p.InputData)
+		input[itemKey], input[indexKey] = p.Items[i], i
+		requestID := fmt.Sprintf("%s-loop-%d", dc.GetRequestID(), i)
+		result, err := runChild(dc, p.PipelineConf, input, requestID, checkpoint)
 		if err != nil {
-			return helper.NewErrorResponse(fmt.Errorf("build loop sub pipeline error at index %d: %v", i, err))
+			return helper.NewErrorResponse(fmt.Errorf("loop index %d: %w", i, err))
 		}
-
-		ctx := context.WithValue(dataContext.Context(), "X-B3-Traceid", fmt.Sprintf("%s-loop-%d", dataContext.GetRequestID(), i))
-		subDataContext := core.NewDataContext(ctx, subPipeline, iterData)
-		
-		result := subPipeline.Run(subDataContext)
-
-		if result.Status != starriver.PipelineStatusSuccess {
-			if p.BreakOnError {
-				return helper.NewErrorResponse(fmt.Errorf("loop sub pipeline executed failed at index %d, err: %v", i, result.Error))
-			} else {
-				dataContext.Warnf("loop sub pipeline executed failed at index %d, err: %v, continuing...", i, result.Error)
-				results = append(results, nil)
-				continue
+		checkpoint = nil
+		switch result.Status {
+		case starriver.PipelineStatusBlocked:
+			return blockChild(result, results)
+		case starriver.PipelineStatusFailure:
+			if p.BreakOnError || dc.Err() != nil {
+				return helper.NewErrorResponse(fmt.Errorf("loop index %d: %w", i, result.Error))
 			}
+			dc.Warnf("loop index %d failed: %v", i, result.Error)
 		}
-
 		results = append(results, result.Data)
 	}
-
-	return helper.NewSuccessDataResponse(map[string]interface{}{
-		"Results": results,
-	})
+	return helper.NewSuccessDataResponse(map[string]any{"Results": results})
 }

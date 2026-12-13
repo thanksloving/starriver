@@ -108,6 +108,12 @@ func (sds *defaultSharedDataStore) Unmarshal(data []byte) error {
 	if err := sds.Codec.Unmarshal(data, &ds); err != nil {
 		return err
 	}
+	if ds.Data == nil {
+		ds.Data = make(map[string]any)
+	}
+	if ds.NodeData == nil {
+		ds.NodeData = make(map[string]map[string]any)
+	}
 	sds.dataStore = ds
 	return nil
 }

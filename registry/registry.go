@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -118,7 +119,10 @@ func GetComponent(name string, namespace *string) *starriver.Component {
 }
 
 func NewBuiltinNode(id, name string) starriver.Node {
-	if nodeFunc := instance.builtinNodes[name[1:]]; nodeFunc != nil {
+	if !strings.HasPrefix(name, starriver.BuiltinNodePrefix) {
+		return nil
+	}
+	if nodeFunc := instance.builtinNodes[strings.ToLower(strings.TrimPrefix(name, starriver.BuiltinNodePrefix))]; nodeFunc != nil {
 		return nodeFunc(id)
 	}
 	return nil

@@ -40,11 +40,11 @@ func registerTemplate() {
 			{
 				Key:      "OutputKey",
 				Required: true,
-				Desc:     "组件输出的结果名称，下一个节点可以通过这个 key 获取到值\" required:\"true\"",
+				Desc:     "组件输出的结果名称，下一个节点可以通过这个 key 获取到值",
 			},
 			{
 				Key:      "Shared",
-				Required: true,
+				Required: false,
 				Desc:     "是否共享该结果，默认不共享，只有依赖的节点能拿到值",
 			},
 		}),

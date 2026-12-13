@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"errors"
+
 	"github.com/sashabaranov/go-openai"
 
 	"github.com/thanksloving/starriver"
@@ -52,6 +54,9 @@ func registerChatGPT() {
 }
 func (c *chatGPT) Execute(dataContext starriver.DataContext, param interface{}) starriver.Response {
 	cp := param.(*chatGPTParam)
+	if cp.Token == "" || cp.Question == "" {
+		return helper.NewErrorResponse(errors.New("ChatGPT requires Token and Question"))
+	}
 	config := openai.DefaultConfig(cp.Token)
 	if cp.ApiUrl != "" {
 		config.BaseURL = cp.ApiUrl
@@ -69,6 +74,9 @@ func (c *chatGPT) Execute(dataContext starriver.DataContext, param interface{}) 
 	resp, err := client.CreateChatCompletion(dataContext, req)
 	if err != nil {
 		return helper.NewErrorResponse(err)
+	}
+	if len(resp.Choices) == 0 {
+		return helper.NewErrorResponse(errors.New("ChatGPT returned no choices"))
 	}
 	return helper.NewSuccessDataResponse(map[string]interface{}{
 		"Answer": resp.Choices[0].Message.Content,

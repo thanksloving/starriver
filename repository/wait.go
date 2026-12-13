@@ -42,7 +42,7 @@ func (w *Waiting) Before(ctx starriver.DataContext) {
 	ctx.Debug("wait start")
 }
 
-func (w *Waiting) After(ctx starriver.DataContext) {
+func (w *Waiting) After(ctx starriver.DataContext, _ starriver.Response) {
 	ctx.Debug("wait end")
 }
 
@@ -52,11 +52,12 @@ func (w *Waiting) Execute(ctx starriver.DataContext, params interface{}) starriv
 	if err != nil {
 		return helper.NewErrorResponse(err)
 	}
-	tc := time.NewTimer(d).C
+	timer := time.NewTimer(d)
+	defer timer.Stop()
 	select {
-	case <-tc:
-	case <-ctx.Context().Done():
-		return helper.NewWarnResponse(ctx.Context().Err())
+	case <-timer.C:
+	case <-ctx.Done():
+		return helper.NewErrorResponse(ctx.Err())
 	}
 	return helper.NewSuccessResponse()
 }
@@ -68,22 +69,13 @@ func parseDuration(durationStr string) (time.Duration, error) {
 	if len(matches) != 3 {
 		return 0, fmt.Errorf("not a valid duration string: %q", durationStr)
 	}
-	var (
-		n, _ = strconv.Atoi(matches[1])
-		dur  = time.Duration(n) * time.Millisecond
-	)
-	switch unit := matches[2]; unit {
-	case "d":
-		dur *= 1000 * 60 * 60 * 24
-	case "h":
-		dur *= 1000 * 60 * 60
-	case "m":
-		dur *= 1000 * 60
-	case "s":
-		dur *= 1000
-	case "ms":
-	default:
-		return 0, fmt.Errorf("invalid time unit in duration string: %q", unit)
+	if matches[2] != "d" {
+		return time.ParseDuration(durationStr)
 	}
-	return dur, nil
+	days, err := strconv.ParseUint(matches[1], 10, 64)
+	const day = 24 * time.Hour
+	if err != nil || days > uint64((1<<63-1)/day) {
+		return 0, fmt.Errorf("duration overflows: %q", durationStr)
+	}
+	return time.Duration(days) * day, nil
 }

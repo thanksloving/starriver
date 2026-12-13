@@ -2,124 +2,119 @@ package core
 
 import (
 	"fmt"
-	"sync"
+	"sort"
 
 	"github.com/hashicorp/go-multierror"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
 	"github.com/thanksloving/starriver/internal/dag"
-	"github.com/thanksloving/starriver/internal/util"
 )
 
 type GraphWalker struct {
-	ParallelSem util.Semaphore
-	lock        sync.Locker
-	serial      bool // execute the pipeline by serial, default is false
-	Pipeline    starriver.Pipeline
+	Pipeline starriver.Pipeline
 }
 
-func (walker *GraphWalker) callback(dataContext starriver.DataContext, vertex dag.Vertex) (resp starriver.Response) {
-	switch walker.Pipeline.GetTaskStatus(vertex.ID()) {
-	case starriver.TaskStatusSuccess, starriver.TaskStatusSkipped:
-		return helper.NewSuccessResponse()
-	case starriver.TaskStatusFailure:
-		return helper.NewErrorResponse(nil)
-	case starriver.TaskStatusInit:
-		// 第一次跑
-	case starriver.TaskStatusBlocked:
-		// 重跑
-	}
-	ch := make(chan starriver.Response, 1)
+func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex) (resp starriver.Response) {
+	id := vertex.ID()
+	tc := walker.Pipeline.GetTaskConfigure(id)
 	defer func() {
 		if resp == nil {
-			resp = helper.NewErrorResponse(fmt.Errorf("%q response is nil, unkonwn exeception", vertex.ID()))
+			resp = helper.NewErrorResponse(fmt.Errorf("task %q returned nil", id))
+		}
+		if resp.GetStatus() == starriver.TaskStatusBlocked {
+			return
+		}
+		if tc.AlwaysPass {
+			resp.SetPass(true)
+		} else if tc.AbortIfError && resp.GetFailureLevel() > starriver.FailureLevelWarning {
+			resp.SetFailureLevel(starriver.FailureLevelFatal)
 		}
 	}()
-	if walker.serial {
-		walker.lock.Lock()
-		defer walker.lock.Unlock()
+	ctx := dc.Context()
+	if err := ctx.Err(); err != nil {
+		return helper.NewErrorResponse(err)
 	}
+	executable, ok := vertex.(starriver.Executable)
+	if !ok { // @any and @not are resolved by the scheduler.
+		return helper.NewSuccessResponse()
+	}
+	ch := make(chan starriver.Response, 1)
 	go func() {
-		var localResp starriver.Response
+		var result starriver.Response
 		defer func() {
 			if r := recover(); r != nil {
-				localResp = helper.NewErrorResponse(fmt.Errorf("%v", r))
+				result = helper.NewErrorResponse(fmt.Errorf("task %q panicked: %v", id, r))
 			}
-			ch <- localResp
+			ch <- result
 		}()
-		if executable, ok := vertex.(starriver.Executable); ok {
-			localResp = walker.execute(dataContext, executable)
-		} else if _, ok := vertex.(dag.Node); ok {
-			dataContext.Debugf("AnyNode Pass, %q", vertex.ID())
-			localResp = helper.NewSuccessResponse()
-		} else {
-			localResp = helper.NewFatalResponse(fmt.Errorf("vertex do not support, %T", vertex))
+		if ctx.Err() == nil {
+			result = walker.execute(dc, executable)
 		}
 	}()
 	select {
-	case <-dataContext.Done():
-		return helper.NewErrorResponse(dataContext.Err())
+	case <-ctx.Done():
+		return helper.NewErrorResponse(ctx.Err())
 	case resp = <-ch:
+		if err := ctx.Err(); err != nil {
+			return helper.NewErrorResponse(err)
+		}
 		return resp
 	}
 }
 
-func (walker *GraphWalker) Walk(graph dag.DAG, dataContext starriver.DataContext) error {
-	responses := graph.Walk(dataContext, walker.callback)
+func (walker *GraphWalker) Walk(graph dag.DAG, dc starriver.DataContext) error {
+	responses := graph.Walk(dc, walker.callback)
+	ids := make([]string, 0, len(responses))
+	for id := range responses {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
 	var errs *multierror.Error
-	for _, resp := range responses {
+	for _, id := range ids {
+		resp := responses[id]
 		if resp.GetFailureLevel() > starriver.FailureLevelWarning && !resp.IsPass() {
-			if err := resp.GetError(); err != nil {
-				errs = multierror.Append(errs, err)
+			err := resp.GetError()
+			if err == nil {
+				err = fmt.Errorf("failed without an error")
 			}
+			errs = multierror.Append(errs, fmt.Errorf("task %q: %w", id, err))
 		}
+	}
+	if errs == nil {
+		return dc.Err()
 	}
 	return errs.ErrorOrNil()
 }
 
-func (walker *GraphWalker) execute(dataContext starriver.DataContext, executable starriver.Executable) (resp starriver.Response) {
-	tc := walker.Pipeline.GetTaskConfigure(executable.ID())
-	if tc.SkipExecution {
-		dataContext.Pipeline().SetTaskStatus(executable.ID(), starriver.TaskStatusSkipped)
-		return helper.NewSuccessResponse()
+func (walker *GraphWalker) execute(dc starriver.DataContext, executable starriver.Executable) (resp starriver.Response) {
+	if after, ok := executable.(starriver.AfterExecute); ok {
+		defer func() { after.After(dc, resp) }()
 	}
-	walker.ParallelSem.Acquire()
-	defer func() {
-		if r := recover(); r != nil {
-			if resp == nil {
-				resp = helper.NewErrorResponse(fmt.Errorf("%q executable execute panic, %v", executable.ID(), r))
-			}
-			dataContext.Errorf("component %q execute error, err=%v", executable.ID(), r)
-		} else if ae, ok := executable.(starriver.AfterExecute); ok {
-			ae.After(dataContext, resp)
-		}
-		walker.ParallelSem.Release()
-	}()
-	var param interface{}
+	var param any
 	if p, ok := executable.(starriver.WithParameters); ok {
 		var err error
-		ap := &assembleParam{id: executable.ID()}
-		if param, err = ap.prepareParameter(dataContext, tc.Params, p.ParameterNew()); err != nil {
+		ap := assembleParam{id: executable.ID()}
+		tc := walker.Pipeline.GetTaskConfigure(executable.ID())
+		if param, err = ap.prepareParameter(dc, tc.Params, p.ParameterNew()); err != nil {
 			return helper.NewErrorResponse(err)
 		}
 	}
 	if be, ok := executable.(starriver.BeforeExecute); ok {
-		be.Before(dataContext)
+		be.Before(dc)
 	}
-	resp = executable.Execute(dataContext, param)
-	if tc.AbortIfError && resp.GetFailureLevel() > starriver.FailureLevelWarning {
-		resp.SetFailureLevel(starriver.FailureLevelFatal)
+	if err := dc.Err(); err != nil {
+		return helper.NewErrorResponse(err)
 	}
-	if tc.AlwaysPass && !resp.IsPass() {
-		resp.SetPass(true)
+	resp = executable.Execute(dc, param)
+	if resp == nil {
+		return helper.NewErrorResponse(fmt.Errorf("task %q returned nil", executable.ID()))
 	}
-	dataContext.Debugf("component %q execute done, resp=%+v", executable.ID(), resp)
-	if listener, ok := executable.(starriver.Listener); ok {
-		if resp.GetFailureLevel() == starriver.FailureLevelNormal {
-			listener.OnSuccess(dataContext, resp.GetData())
+	if listener, ok := executable.(starriver.Listener); ok && resp.GetStatus() != starriver.TaskStatusBlocked {
+		if resp.IsPass() && resp.GetFailureLevel() == starriver.FailureLevelNormal {
+			listener.OnSuccess(dc, resp.GetData())
 		} else {
-			listener.OnFailure(dataContext, resp.GetError())
+			listener.OnFailure(dc, resp.GetError())
 		}
 	}
 	return resp

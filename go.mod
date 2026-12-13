@@ -6,7 +6,6 @@ require (
 	github.com/google/uuid v1.5.0
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/json-iterator/go v1.1.12
-	github.com/mcuadros/go-defaults v1.2.0
 	github.com/ohler55/ojg v1.20.3
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/sashabaranov/go-openai v1.17.9

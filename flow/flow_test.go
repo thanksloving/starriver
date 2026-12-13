@@ -1,37 +1,90 @@
 package flow
 
 import (
+	"context"
+	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/helper"
 )
 
 func TestCronRun_MultipleExecution(t *testing.T) {
+	var runs atomic.Int32
+	registerTask("CronCount", func(dc starriver.DataContext) starriver.Response {
+		runs.Add(1)
+		return helper.NewSuccessResponse()
+	})
 	re := NewRiverEngine()
 	defer re.Destroy()
+	conf := starriver.PipelineConf{Name: "cron", Pipeline: []starriver.Task{{ID: "count", Name: "CronCount"}}}
+	re.CronRun("0 0 0 1 1 *", conf, nil)
+	entries := re.cronClient.Entries()
+	require.Len(t, entries, 1)
+	entries[0].Job.Run()
+	entries[0].Job.Run()
+	assert.EqualValues(t, 2, runs.Load())
+}
 
-	conf := starriver.PipelineConf{
-		Name: "test_cron",
-		Pipeline: []starriver.Task{
-			{
-				ID:   "task1",
-				Name: "@Any",
-			},
-		},
+func TestRiverEngine_CancelWaiting(t *testing.T) {
+	re := NewRiverEngine(func(e *RiverEngine) { e.WorkerConcurrency = 1 })
+	defer re.Destroy()
+	re.Semaphore.Acquire()
+	defer re.Semaphore.Release()
+	p, err := NewPipeline(starriver.PipelineConf{Pipeline: []starriver.Task{{ID: "root", Name: "@Any"}}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	dc := NewDataContext(ctx, p, nil)
+	done := make(chan starriver.Result, 1)
+	go func() { done <- re.Run(dc, p) }()
+	cancel()
+	select {
+	case result := <-done:
+		assert.ErrorIs(t, result.Error, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled job waited for an engine slot")
 	}
+}
 
-	// Will run every second
-	re.CronRun("* * * * * *", conf, nil)
+func TestGetComponents_JSON(t *testing.T) {
+	data, err := json.Marshal(GetComponents())
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "SubPipeline")
+}
 
-	// Wait 2.5 seconds to ensure it runs at least 2 times
-	time.Sleep(2500 * time.Millisecond)
+type eventRecorder struct {
+	starriver.EventHandler
+	end func(starriver.DataContext)
+}
 
-	// Without the fix, the second run would just skip the pipeline execution because the singleton pipeline state is TaskStatusSuccess
-	// With the fix, NewPipeline is called each time, ensuring it runs.
-	// Note: It's hard to assert the internal cron execution count precisely without mocking the cron client,
-	// but this test ensures the changed signature and logic don't panic and work as expected.
-	assert.NotNil(t, re.cronClient)
+func (*eventRecorder) OnStart(starriver.DataContext)    {}
+func (h *eventRecorder) OnEnd(dc starriver.DataContext) { h.end(dc) }
+
+func TestRiverEngine_EndAfterRelease(t *testing.T) {
+	events := &eventRecorder{}
+	engine := NewRiverEngine(SetEventHandler(events), func(re *RiverEngine) { re.WorkerConcurrency = 1 })
+	defer engine.Destroy()
+	conf := starriver.PipelineConf{Pipeline: []starriver.Task{{ID: "root", Name: "@any"}}}
+	var calls int
+	events.end = func(dc starriver.DataContext) {
+		calls++
+		assert.NotEmpty(t, dc.GetRequestID())
+		assert.Equal(t, starriver.PipelineStatusSuccess, dc.Pipeline().GetStatus())
+		if calls == 1 {
+			p, err := NewPipeline(conf)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			assert.NoError(t, engine.Run(NewDataContext(ctx, p, nil), p).Error)
+		}
+	}
+	p, err := NewPipeline(conf)
+	require.NoError(t, err)
+	assert.NoError(t, engine.Run(NewDataContext(context.Background(), p, nil), p).Error)
+	assert.Equal(t, 2, calls)
 }

@@ -1,6 +1,8 @@
 package core
 
 import (
+	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -20,6 +22,7 @@ type (
 		walker         GraphWalker
 		TaskConfigures map[string]starriver.TaskConfigure
 		lock           sync.RWMutex
+		running        bool
 		TaskStatuses   map[string]starriver.TaskStatus
 		ResultKeys     []string
 		Timeout        *time.Duration
@@ -39,6 +42,8 @@ func (p *pipeline) GetTaskConfigure(taskId string) starriver.TaskConfigure {
 }
 
 func (p *pipeline) GetStatus() starriver.PipelineStatus {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
 	return p.status
 }
 
@@ -51,8 +56,8 @@ func (p *pipeline) Env(key string) (interface{}, bool) {
 }
 
 func (p *pipeline) GetTaskStatus(taskID string) starriver.TaskStatus {
-	p.lock.Lock()
-	defer p.lock.Unlock()
+	p.lock.RLock()
+	defer p.lock.RUnlock()
 	return p.TaskStatuses[taskID]
 }
 
@@ -64,27 +69,10 @@ func (p *pipeline) SetTaskStatus(taskID string, state starriver.TaskStatus) bool
 		return false
 	case starriver.TaskStatusBlocked, starriver.TaskStatusInit:
 		p.TaskStatuses[taskID] = state
+	default:
+		return false
 	}
 	return true
-}
-
-func (p *pipeline) checkBlocked(dataContext starriver.DataContext) *starriver.Result {
-	for _, taskStatus := range p.TaskStatuses {
-		if taskStatus != starriver.TaskStatusBlocked {
-			continue
-		}
-		p.status = starriver.PipelineStatusBlocked
-		snapshot, err := dataContext.Marshal()
-		if err != nil {
-			dataContext.Errorf("[pipeline]%q snapshot error %v", p.Name, err)
-		}
-		return &starriver.Result{
-			Status:   p.status,
-			State:    p.TaskStatuses,
-			Snapshot: snapshot,
-		}
-	}
-	return nil
 }
 
 func (p *pipeline) assembleResult(dataContext starriver.DataContext) map[string]interface{} {
@@ -115,28 +103,47 @@ func (p *pipeline) assembleResult(dataContext starriver.DataContext) map[string]
 	return data
 }
 
-func (p *pipeline) Run(dataContext starriver.DataContext) starriver.Result {
-	defer dataContext.Release()
+func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
+	p.lock.Lock()
+	if p.running || p.status != starriver.PipelineStatusInit && p.status != starriver.PipelineStatusBlocked {
+		p.lock.Unlock()
+		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: fmt.Errorf("pipeline %q already started", p.Name)}
+	}
+	p.running = true
+	p.lock.Unlock()
+	defer dc.Release()
+	defer func() {
+		p.lock.Lock()
+		defer p.lock.Unlock()
+		p.status = result.Status
+		p.running = false
+	}()
 	if p.Timeout != nil {
-		cancel := dataContext.WithTimeout(*p.Timeout)
+		cancel := dc.WithTimeout(*p.Timeout)
 		defer cancel()
 	}
-	if err := p.walker.Walk(p.Graph, dataContext); err != nil {
-		p.status = starriver.PipelineStatusFailure
-		return starriver.Result{
-			Status: p.status,
-			State:  p.TaskStatuses,
-			Error:  err,
+	result.Error = p.walker.Walk(p.Graph, dc)
+	p.lock.RLock()
+	result.State = maps.Clone(p.TaskStatuses)
+	p.lock.RUnlock()
+	if result.Error != nil {
+		result.Status = starriver.PipelineStatusFailure
+		return
+	}
+	for _, state := range result.State {
+		if state == starriver.TaskStatusBlocked {
+			result.Status = starriver.PipelineStatusBlocked
+			snapshot, err := dc.Marshal()
+			if err != nil {
+				result.Status = starriver.PipelineStatusFailure
+				result.Error = fmt.Errorf("snapshot pipeline %q: %w", p.Name, err)
+			} else {
+				result.Snapshot = snapshot
+			}
+			return
 		}
 	}
-	if result := p.checkBlocked(dataContext); result != nil {
-		return *result
-	}
-	p.status = starriver.PipelineStatusSuccess
-	data := p.assembleResult(dataContext)
-	return starriver.Result{
-		Data:   data,
-		Status: p.status,
-		State:  p.TaskStatuses,
-	}
+	result.Status = starriver.PipelineStatusSuccess
+	result.Data = p.assembleResult(dc)
+	return
 }

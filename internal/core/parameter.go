@@ -1,10 +1,11 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 
-	dafaults "github.com/mcuadros/go-defaults"
+	"gopkg.in/yaml.v3"
 
 	"github.com/thanksloving/starriver"
 )
@@ -19,27 +20,83 @@ func (ap *assembleParam) prepareParameter(dataContext starriver.DataContext, par
 			err = fmt.Errorf("prepare parameter error, %v", r)
 		}
 	}()
-	dafaults.SetDefaults(paramObj)
-	v := reflect.ValueOf(paramObj).Elem()
-	if !v.CanAddr() {
-		return nil, fmt.Errorf("cannot assign to the item passed, item must be a pointer in order to assign")
+	v := reflect.ValueOf(paramObj)
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return nil, fmt.Errorf("task %q: ParameterNew must return a non-nil struct pointer", ap.id)
 	}
-	for _, paramConfig := range paramConfigs {
-		val, err := ap.getValue(dataContext, paramConfig)
+	v = v.Elem()
+	if err := applyDefaults(v); err != nil {
+		return nil, err
+	}
+	for _, config := range paramConfigs {
+		field := v.FieldByName(config.Name)
+		if !field.CanSet() {
+			return nil, fmt.Errorf("task %q: unknown parameter %q", ap.id, config.Name)
+		}
+		value, err := ap.getValue(dataContext, config)
 		if err != nil {
 			return nil, err
 		}
-		if val == nil {
+		if value == nil {
 			continue
 		}
-		if field := v.FieldByName(paramConfig.Name); field.CanAddr() {
-			field.Set(reflect.ValueOf(val))
-		} else {
-			err = fmt.Errorf("[PrepareParameter]id= %q parameter %q init failed, config=%+v", ap.id, paramConfig.Name, paramConfig)
-			return nil, err
+		if err := assignParameter(field, value); err != nil {
+			return nil, fmt.Errorf("task %q parameter %q: %w", ap.id, config.Name, err)
 		}
 	}
 	return paramObj, nil
+}
+
+// Only visit tagged fields and nested values. Untagged pointers such as
+// PipelineConf.Timeout must be left alone.
+func applyDefaults(v reflect.Value) error {
+	for i := 0; i < v.NumField(); i++ {
+		field := v.Field(i)
+		if !field.CanSet() {
+			continue
+		}
+		def, ok := v.Type().Field(i).Tag.Lookup("default")
+		if ok && field.IsZero() {
+			if field.Kind() == reflect.String {
+				field.SetString(def)
+			} else if err := yaml.Unmarshal([]byte(def), field.Addr().Interface()); err != nil {
+				return fmt.Errorf("default for %s: %w", v.Type().Field(i).Name, err)
+			}
+		}
+		if field.Kind() == reflect.Struct {
+			if err := applyDefaults(field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func assignParameter(field reflect.Value, value any) error {
+	src := reflect.ValueOf(value)
+	if src.Type().AssignableTo(field.Type()) {
+		field.Set(src)
+		return nil
+	}
+	if src.Kind() == reflect.Pointer && !src.IsNil() && src.Elem().Type().AssignableTo(field.Type()) {
+		field.Set(src.Elem())
+		return nil
+	}
+	if (src.Kind() == reflect.Slice || src.Kind() == reflect.Array) && field.Type() == reflect.TypeOf([]any{}) {
+		items := make([]any, src.Len())
+		for i := range items {
+			items[i] = src.Index(i).Interface()
+		}
+		field.Set(reflect.ValueOf(items))
+		return nil
+	}
+	// Decode maps into typed configurations and reject fractional or overflowing
+	// integers instead of silently truncating them with reflect.Convert.
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, field.Addr().Interface())
 }
 
 func (ap *assembleParam) getValue(dataContext starriver.DataContext, paramConfig starriver.Param) (val interface{}, err error) {
@@ -70,9 +127,10 @@ func (ap *assembleParam) getValue(dataContext starriver.DataContext, paramConfig
 			}
 		}
 	default:
-		if paramConfig.Required {
-			err = fmt.Errorf("[PrepareParameter]id=%q param type is not support, %v", ap.id, paramConfig)
-		}
+		return nil, fmt.Errorf("task %q: unsupported parameter type %q", ap.id, paramConfig.Type)
+	}
+	if err == nil && paramConfig.Required && val == nil {
+		err = fmt.Errorf("task %q: missing required parameter %q", ap.id, paramConfig.Name)
 	}
 	return val, err
 }

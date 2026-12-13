@@ -1,12 +1,13 @@
 package repository
 
 import (
-	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
+	"github.com/thanksloving/starriver/internal/builtin"
 	"github.com/thanksloving/starriver/internal/core"
 	"github.com/thanksloving/starriver/registry"
 )
@@ -50,32 +51,84 @@ func registerSubPipeline() {
 	)
 }
 
-func (s *subPipelineComponent) ParameterNew() interface{} {
-	return &subPipelineParam{}
+func (s *subPipelineComponent) Execute(dc starriver.DataContext, param interface{}) starriver.Response {
+	p := param.(*subPipelineParam)
+	checkpoint, err := loadChild(dc, s.ID())
+	if err != nil {
+		return helper.NewErrorResponse(err)
+	}
+	result, err := runChild(dc, p.PipelineConf, p.InputData, dc.GetRequestID(), checkpoint)
+	if err != nil {
+		return helper.NewErrorResponse(err)
+	}
+	switch result.Status {
+	case starriver.PipelineStatusBlocked:
+		return blockChild(result, nil)
+	case starriver.PipelineStatusFailure:
+		return helper.NewErrorResponse(fmt.Errorf("subpipeline %q: %w", p.PipelineConf.Name, result.Error))
+	}
+	return helper.NewSuccessDataResponse(map[string]any{"Result": result.Data})
 }
 
-func (s *subPipelineComponent) Execute(dataContext starriver.DataContext, param interface{}) starriver.Response {
-	p := param.(*subPipelineParam)
-	
-	// Create sub-pipeline
-	subPipeline, err := core.BuildPipeline(p.PipelineConf, starriver.PipelineStatusInit, make(map[string]starriver.TaskStatus))
+// Child snapshots live in the blocked node's output, isolated from shared keys.
+// The number of completed iterations is also the index to resume.
+type childCheckpoint struct {
+	State    map[string]starriver.TaskStatus
+	Snapshot []byte
+	Results  []map[string]any
+}
+
+const checkpointKey = "__starriver_child"
+
+func loadChild(dc starriver.DataContext, id string) (*childCheckpoint, error) {
+	if dc.Pipeline().GetTaskStatus(id) != starriver.TaskStatusBlocked {
+		return nil, nil
+	}
+	raw, _ := dc.GetDependNodeValue(id, checkpointKey)
+	encoded, ok := raw.(string)
+	if !ok {
+		return nil, fmt.Errorf("missing checkpoint for blocked task %q", id)
+	}
+	var checkpoint childCheckpoint
+	if err := json.Unmarshal([]byte(encoded), &checkpoint); err != nil {
+		return nil, fmt.Errorf("restore task %q: %w", id, err)
+	}
+	if len(checkpoint.State) == 0 || len(checkpoint.Snapshot) == 0 {
+		return nil, fmt.Errorf("invalid checkpoint for task %q", id)
+	}
+	return &checkpoint, nil
+}
+
+func blockChild(child starriver.Result, results []map[string]any) starriver.Response {
+	encoded, err := json.Marshal(childCheckpoint{State: child.State, Snapshot: child.Snapshot, Results: results})
 	if err != nil {
-		return helper.NewErrorResponse(fmt.Errorf("build sub pipeline error: %v", err))
+		return helper.NewErrorResponse(fmt.Errorf("save child checkpoint: %w", err))
 	}
-	
-	// Create context for sub-pipeline
-	// We inherit the request ID and timeout if possible, but use a new data store
-	ctx := context.WithValue(dataContext.Context(), "X-B3-Traceid", dataContext.GetRequestID())
-	subDataContext := core.NewDataContext(ctx, subPipeline, p.InputData)
-	
-	// Run sub-pipeline
-	result := subPipeline.Run(subDataContext)
-	
-	if result.Status != starriver.PipelineStatusSuccess {
-		return helper.NewErrorResponse(fmt.Errorf("sub pipeline executed failed with status: %s, err: %v", result.Status, result.Error))
+	return helper.NewBlockedDataResponse(map[string]any{checkpointKey: string(encoded)})
+}
+
+func runChild(parent starriver.DataContext, conf starriver.PipelineConf, input map[string]any, requestID string, checkpoint *childCheckpoint) (starriver.Result, error) {
+	if err := parent.Err(); err != nil {
+		return starriver.Result{}, err
 	}
-	
-	return helper.NewSuccessDataResponse(map[string]interface{}{
-		"Result": result.Data,
-	})
+	status := starriver.PipelineStatusInit
+	var states map[string]starriver.TaskStatus
+	opts := []core.ContextOption{core.SetRequestID(requestID)}
+	if checkpoint != nil {
+		// Input was applied before the first run. The child may have updated or deleted it.
+		input = nil
+		status = starriver.PipelineStatusBlocked
+		states = checkpoint.State
+		store := builtin.NewSharedDataStore()
+		if err := store.Unmarshal(checkpoint.Snapshot); err != nil {
+			return starriver.Result{}, fmt.Errorf("restore child snapshot: %w", err)
+		}
+		opts = append(opts, core.SetSharedDataStore(store))
+	}
+	child, err := core.BuildPipeline(conf, status, states)
+	if err != nil {
+		return starriver.Result{}, fmt.Errorf("build child %q: %w", conf.Name, err)
+	}
+	dc := core.NewDataContext(parent.Context(), child, input, opts...)
+	return child.Run(dc), nil
 }

@@ -1,6 +1,8 @@
 package repository
 
 import (
+	"fmt"
+
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
 	"github.com/thanksloving/starriver/registry"
@@ -33,6 +35,7 @@ func registerReShareDataNode() {
 
 func (spd *ReShareDataNode) Execute(dc starriver.DataContext, params interface{}) starriver.Response {
 	data := params.(*restoreData)
+	updates := make(map[string]any, len(data.Data))
 	for key, sharedKey := range data.Data {
 		value, ok := dc.Get(key)
 		if !ok {
@@ -41,14 +44,18 @@ func (spd *ReShareDataNode) Execute(dc starriver.DataContext, params interface{}
 		}
 		newKey, ok := sharedKey.(string)
 		if !ok {
-			dc.Warnf("ShareData key not string, key=%v, type=%T", newKey, newKey)
+			dc.Warnf("ShareData destination for %q must be a string, got %T", key, sharedKey)
 			continue
 		}
-		if v, ok := dc.Get(sharedKey.(string)); ok {
-			dc.Warnf("ShareData with key %q will be override from %v to %v", sharedKey, v, value)
+		if _, exists := updates[newKey]; exists {
+			return helper.NewErrorResponse(fmt.Errorf("duplicate destination %q", newKey))
 		}
-		ok = dc.Set(sharedKey.(string), value)
-		dc.Debugf("ReShare key=%q to key=%q %v, value=%v", key, newKey, ok, value)
+		updates[newKey] = value
+	}
+	for newKey, value := range updates {
+		if dc.Set(newKey, value) {
+			dc.Warnf("ShareData overwrote key %q", newKey)
+		}
 	}
 	return helper.NewSuccessResponse()
 }

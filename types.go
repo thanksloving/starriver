@@ -85,13 +85,13 @@ type (
 	}
 
 	Component struct {
-		Name      string  `json:"name"`
-		Namespace *string `json:"namespace"`
-		Desc      string  `json:"desc"`
-		Executor  func(id string) Executable
-		Input     []InputParam           `json:"input"`
-		Output    map[string]OutputValue `json:"output"`
-		Timeout   *time.Duration         `json:"timeout"`
+		Name      string                     `json:"name"`
+		Namespace *string                    `json:"namespace"`
+		Desc      string                     `json:"desc"`
+		Executor  func(id string) Executable `json:"-"`
+		Input     []InputParam               `json:"input"`
+		Output    map[string]OutputValue     `json:"output"`
+		Timeout   *time.Duration             `json:"timeout"`
 	}
 
 	InputParam struct {

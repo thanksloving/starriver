@@ -16,7 +16,7 @@ type response struct {
 
 func (r *response) GetStatus() starriver.TaskStatus {
 	if r.Status == "" {
-		r.Status = starriver.TaskStatusInit
+		return starriver.TaskStatusInit
 	}
 	return r.Status
 }
@@ -77,10 +77,15 @@ func NewWarnResponse(err error) starriver.Response {
 }
 
 func NewBlockedResponse() starriver.Response {
+	return NewBlockedDataResponse(nil)
+}
+
+// NewBlockedDataResponse persists node-local data for the next resume.
+func NewBlockedDataResponse(data map[string]any) starriver.Response {
 	return &response{
 		Pass:         false,
 		FailureLevel: starriver.FailureLevelNormal,
-		Status:       starriver.TaskStatusBlocked,
+		Status:       starriver.TaskStatusBlocked, Data: data,
 	}
 }
 

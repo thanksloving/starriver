@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
+	"flag"
 	"os"
-	"path/filepath"
 
 	log "github.com/sirupsen/logrus"
 
@@ -11,8 +11,9 @@ import (
 )
 
 func main() {
-	pwd, _ := os.Getwd()
-	config, err := os.ReadFile(filepath.Join(pwd, "/sample/demo.yml"))
+	path := flag.String("config", "sample/demo.yml", "workflow YAML file")
+	flag.Parse()
+	config, err := os.ReadFile(*path)
 	if err != nil {
 		panic(err)
 	}
@@ -32,5 +33,8 @@ func main() {
 	engine := flow.NewRiverEngine()
 	defer engine.Destroy()
 	result := engine.Run(dc, pipeline)
+	if result.Error != nil {
+		log.Fatalf("pipeline failed: %v", result.Error)
+	}
 	log.Infof("Data=%+v, Status=%s, State=%+v", result.Data, result.Status, result.State)
 }

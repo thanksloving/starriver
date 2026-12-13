@@ -74,3 +74,14 @@ func TestRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestRestore_MissingMaps(t *testing.T) {
+	store := NewSharedDataStore()
+	assert.NoError(t, store.Unmarshal([]byte(`{"data":null}`)))
+	ctx := context.Background()
+	store.Set(ctx, "value", 1)
+	store.SetCurrentNodeData(ctx, "task", map[string]any{"value": 2})
+	v, ok := store.GetDependNodeValue(ctx, "task", "value")
+	assert.True(t, ok)
+	assert.Equal(t, 2, v)
+}

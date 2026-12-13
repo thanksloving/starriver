@@ -23,7 +23,7 @@ type (
 
 	identityWithParameters struct {
 		basicSkeleton
-		value reflect.Value
+		paramType reflect.Type
 		starriver.WithParameters
 	}
 )
@@ -38,22 +38,18 @@ func NewSkeleton(id string) Skeleton {
 
 func NewSkeletonWithParameter(id string, param interface{}) SkeletonWithParameter {
 	paramType := reflect.TypeOf(param)
-	var value reflect.Value
-	switch paramType.Kind() {
-	case reflect.Pointer:
-		elem := paramType.Elem()
-		value = reflect.New(elem)
-	case reflect.Struct:
-		value = reflect.New(paramType)
-	default:
+	if paramType != nil && paramType.Kind() == reflect.Pointer {
+		paramType = paramType.Elem()
+	}
+	if paramType == nil || paramType.Kind() != reflect.Struct {
 		panic("param must be struct or pointer to struct")
 	}
 	return &identityWithParameters{
 		basicSkeleton: basicSkeleton{Id: id},
-		value:         value,
+		paramType:     paramType,
 	}
 }
 
 func (iwp *identityWithParameters) ParameterNew() interface{} {
-	return iwp.value.Interface()
+	return reflect.New(iwp.paramType).Interface()
 }

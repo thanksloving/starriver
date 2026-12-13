@@ -46,7 +46,7 @@ func (j *JsonPath) Execute(dataContext starriver.DataContext, param interface{})
 	p := param.(*jsonParam)
 	obj, err := oj.ParseString(p.JsonString)
 	if err != nil {
-		dataContext.Errorf("[%q]not a valid json, err=%v, json=%q", j.ID(), err, p.JsonString)
+		dataContext.Errorf("[%q]not a valid json, err=%v", j.ID(), err)
 		return helper.NewErrorResponse(err)
 	}
 	result := make(map[string]interface{})

@@ -14,6 +14,7 @@ type (
 	// acyclicGraph is a specialization of Graph that cannot have cycles.
 	acyclicGraph struct {
 		Graph
+		concurrency int
 	}
 
 	DAG interface {
@@ -53,9 +54,9 @@ func (g *acyclicGraph) DirectedGraph() Grapher {
 	return g
 }
 
-// Ancestors Returns a Set that includes every Vertex yielded by walking down from the
+// Descendents returns the vertices reachable by walking down from the
 // provided starting Vertex v.
-func (g *acyclicGraph) Ancestors(v Vertex) (Set, error) {
+func (g *acyclicGraph) Descendents(v Vertex) (Set, error) {
 	s := make(Set)
 	memoFunc := func(v Vertex, d int) error {
 		s.Add(v)
@@ -69,9 +70,9 @@ func (g *acyclicGraph) Ancestors(v Vertex) (Set, error) {
 	return s, nil
 }
 
-// Descendents Returns a Set that includes every Vertex yielded by walking up from the
+// Ancestors returns the vertices reachable by walking up from the
 // provided starting Vertex v.
-func (g *acyclicGraph) Descendents(v Vertex) (Set, error) {
+func (g *acyclicGraph) Ancestors(v Vertex) (Set, error) {
 	s := make(Set)
 	memoFunc := func(v Vertex, d int) error {
 		s.Add(v)
@@ -95,6 +96,7 @@ func (g *acyclicGraph) Leaves() ([]Vertex, error) {
 	if lens := len(leaves); lens == 0 {
 		return nil, fmt.Errorf("no leaves found, not a DAG graph")
 	}
+	sort.Slice(leaves, func(i, j int) bool { return leaves[i].ID() < leaves[j].ID() })
 	return leaves, nil
 }
 
@@ -198,17 +200,9 @@ func (g *acyclicGraph) Cycles() [][]Vertex {
 	return cycles
 }
 
-// Walk walks the graph, calling your callback as each node is visited.
-// This will walk nodes in parallel if it can. The resulting diagnostics
-// contains problems from all graphs visited, in no particular order.
-func (g *acyclicGraph) Walk(dataContext starriver.DataContext, cb WalkFunc) starriver.Responses {
-	w := &Walker{
-		DataContext: dataContext,
-		Callback:    cb,
-		Reverse:     false,
-	}
-	w.Update(g)
-	return w.Wait()
+// WithConcurrency limits the number of callbacks dispatched at once.
+func WithConcurrency(limit int) Option {
+	return func(g *acyclicGraph) { g.concurrency = limit }
 }
 
 type vertexAtDepth struct {

@@ -17,6 +17,7 @@ type (
 
 	dataContext struct {
 		requestID string
+		mu        sync.RWMutex
 		ctx       context.Context
 		cancel    context.CancelFunc
 
@@ -26,22 +27,14 @@ type (
 	}
 )
 
-var (
-	contextPool = sync.Pool{
-		New: func() interface{} {
-			return new(dataContext)
-		},
-	}
-
-	_ starriver.DataContext = (*dataContext)(nil)
-)
+var _ starriver.DataContext = (*dataContext)(nil)
 
 func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialData map[string]interface{},
 	opts ...ContextOption) starriver.DataContext {
 	if pipeline == nil {
 		panic("pipeline is nil")
 	}
-	sc := contextPool.Get().(*dataContext)
+	sc := new(dataContext)
 	sc.ctx, sc.cancel = context.WithCancel(ctx)
 	sc.Logger = builtin.NewLogger()
 	sc.Logger.SetLoggerLevel(starriver.DebugLevel)
@@ -49,8 +42,8 @@ func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialDat
 		opt(sc)
 	}
 	if sc.requestID == "" {
-		if traceId := ctx.Value("X-B3-Traceid"); traceId != nil {
-			sc.requestID = traceId.(string)
+		if traceID, ok := ctx.Value("X-B3-Traceid").(string); ok && traceID != "" {
+			sc.requestID = traceID
 		} else {
 			sc.requestID = uuid.New().String()
 		}
@@ -60,6 +53,7 @@ func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialDat
 	}
 	sc.pipeline = pipeline
 	sc.requestID = fmt.Sprintf("%s#%s", pipeline.GetName(), sc.requestID)
+	sc.Configure(pipeline.GetName(), sc.requestID)
 	for k, v := range initialData {
 		sc.SharedDataStore.Set(ctx, k, v)
 	}
@@ -91,14 +85,8 @@ func SetLogger(logger starriver.Logger) ContextOption {
 }
 
 func (dc *dataContext) Release() {
+	// Event handlers and cancelled workers may still hold this context.
 	dc.cancel()
-	dc.ctx = nil
-	dc.cancel = nil
-	dc.requestID = ""
-	dc.SharedDataStore = nil
-	dc.Logger = nil
-	dc.pipeline = nil
-	contextPool.Put(dc)
 }
 
 func (dc *dataContext) Env(key string) (interface{}, bool) {
@@ -106,6 +94,8 @@ func (dc *dataContext) Env(key string) (interface{}, bool) {
 }
 
 func (dc *dataContext) Context() context.Context {
+	dc.mu.RLock()
+	defer dc.mu.RUnlock()
 	return dc.ctx
 }
 
@@ -118,22 +108,24 @@ func (dc *dataContext) GetRequestID() string {
 }
 
 func (dc *dataContext) Deadline() (deadline time.Time, ok bool) {
-	return dc.ctx.Deadline()
+	return dc.Context().Deadline()
 }
 
 func (dc *dataContext) Done() <-chan struct{} {
-	return dc.ctx.Done()
+	return dc.Context().Done()
 }
 
 func (dc *dataContext) Err() error {
-	return dc.ctx.Err()
+	return dc.Context().Err()
 }
 
 func (dc *dataContext) Value(key any) any {
-	return dc.ctx.Value(key)
+	return dc.Context().Value(key)
 }
 
 func (dc *dataContext) WithValue(key, value any) {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
 	dc.ctx = context.WithValue(dc.ctx, key, value)
 }
 
@@ -142,6 +134,8 @@ func (dc *dataContext) Stop() {
 }
 
 func (dc *dataContext) WithTimeout(timeout time.Duration) context.CancelFunc {
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
 	var cancel context.CancelFunc
 	dc.ctx, cancel = context.WithTimeout(dc.ctx, timeout)
 	return cancel

@@ -2,6 +2,8 @@ package dag
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"reflect"
 
 	"github.com/spf13/cast"
@@ -74,7 +76,7 @@ func (e *basicEdge) Target() Vertex {
 }
 
 func (e *basicEdge) ID() string {
-	return e.S.ID() + "->" + e.T.ID()
+	return fmt.Sprintf("%q->%q", e.S.ID(), e.T.ID())
 }
 
 func (e *basicEdge) WithProperties(properties map[string]interface{}) Edge {
@@ -88,6 +90,12 @@ func (e *basicEdge) WithProperties(properties map[string]interface{}) Edge {
 	return e
 }
 
+// Keep the conditional edge when chaining WithProperties.
+func (c *conditionEdge) WithProperties(properties map[string]interface{}) Edge {
+	c.basicEdge.WithProperties(properties)
+	return c
+}
+
 func (c *conditionEdge) Match(dc starriver.DataContext) bool {
 	val, ok := dc.Get(c.key)
 	if !ok {
@@ -96,16 +104,16 @@ func (c *conditionEdge) Match(dc starriver.DataContext) bool {
 	}
 	switch c.operator {
 	case starriver.ConditionEQ:
-		return reflect.DeepEqual(val, c.value)
+		return conditionEqual(val, c.value)
 	case starriver.ConditionNE:
-		return !reflect.DeepEqual(val, c.value)
+		return !conditionEqual(val, c.value)
 	case starriver.ConditionIn:
 		s := reflect.ValueOf(c.value)
 		if s.Kind() != reflect.Slice {
 			return false
 		}
 		for i := 0; i < s.Len(); i++ {
-			if reflect.DeepEqual(val, s.Index(i).Interface()) {
+			if conditionEqual(val, s.Index(i).Interface()) {
 				return true
 			}
 		}
@@ -121,24 +129,58 @@ func (c *conditionEdge) Match(dc starriver.DataContext) bool {
 	return false
 }
 
+func conditionEqual(a, b any) bool {
+	if reflect.DeepEqual(a, b) {
+		return true
+	}
+	x, y := number(a), number(b)
+	return x != nil && y != nil && x.Cmp(y) == 0
+}
+
+// Compare YAML ints, JSON floats and typed task outputs without rounding
+// large integers to float64. Strings and booleans stay distinct for equality.
+func number(value any) *big.Float {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return new(big.Float).SetInt64(v.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return new(big.Float).SetUint64(v.Uint())
+	case reflect.Float32, reflect.Float64:
+		if !math.IsNaN(v.Float()) {
+			return big.NewFloat(v.Float())
+		}
+	}
+	return nil
+}
+
 func compareNumberValue(source, target interface{}, operator starriver.ConditionOperator) (bool, error) {
-	s, e := cast.ToFloat64E(source)
-	if e != nil {
-		return false, e
+	s, t := number(source), number(target)
+	if s == nil || t == nil {
+		// Retain numeric string support for ordered comparisons.
+		a, err := cast.ToFloat64E(source)
+		if err != nil {
+			return false, err
+		}
+		b, err := cast.ToFloat64E(target)
+		if err != nil {
+			return false, err
+		}
+		s, t = number(a), number(b)
+		if s == nil || t == nil {
+			return false, fmt.Errorf("invalid numeric comparison")
+		}
 	}
-	t, e := cast.ToFloat64E(target)
-	if e != nil {
-		return false, e
-	}
+	cmp := s.Cmp(t)
 	switch operator {
 	case starriver.ConditionGT:
-		return s > t, nil
+		return cmp > 0, nil
 	case starriver.ConditionLT:
-		return s < t, nil
+		return cmp < 0, nil
 	case starriver.ConditionGE:
-		return s >= t, nil
+		return cmp >= 0, nil
 	case starriver.ConditionLE:
-		return s <= t, nil
+		return cmp <= 0, nil
 	default:
 		return false, fmt.Errorf("%q not support", operator)
 	}

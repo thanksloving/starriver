@@ -1,0 +1,43 @@
+name: nested_loop
+result: [Results]
+pipeline:
+  - task: extract
+    name: RegExp
+    config:
+      params:
+        - {name: Expr, type: literal, literal: '[a-z]'}
+        - {name: Content, type: literal, literal: abc}
+  - task: loop
+    name: Loop
+    depends: [{task: extract}]
+    config:
+      params:
+        - {name: Items, type: variable, variable: Result}
+        - {name: MaxLoop, type: literal, literal: 2}
+        - name: PipelineConf
+          type: literal
+          literal:
+            timeout: 1s
+            result: [Result]
+            pipeline:
+              - task: sub
+                name: SubPipeline
+                config:
+                  params:
+                    - name: InputData
+                      type: mapping
+                      mapping:
+                        item: {type: variable, variable: loop_item}
+                        i: {type: variable, variable: loop_index}
+                    - name: PipelineConf
+                      type: literal
+                      literal:
+                        result: [line]
+                        pipeline:
+                          - task: render
+                            name: Template
+                            config:
+                              timeout: 1s
+                              params:
+                                - {name: Template, type: literal, literal: '{{ str "i" }}={{ str "item" }}'}
+                                - {name: OutputKey, type: literal, literal: line}

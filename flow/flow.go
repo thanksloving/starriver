@@ -34,6 +34,7 @@ var (
 	SetRequestID   = core.SetRequestID
 	// NewSharedDataStore 新建自己的共享数据存储，主要用于修改默认的序列化方式。默认使用的 json 序列化方式对数字类型会有精度损失或类型错乱。
 	NewSharedDataStore = builtin.NewSharedDataStore
+	WithCodec          = builtin.WithCodec
 	SetSharedDataStore = core.SetSharedDataStore
 	SetLogger          = core.SetLogger
 	SetLogLevel        = core.SetLogLevel
@@ -56,7 +57,7 @@ func LoadPipelineByJson(jsonConf string) (*starriver.PipelineConf, error) {
 }
 
 func NewPipeline(conf starriver.PipelineConf) (starriver.Pipeline, error) {
-	return core.BuildPipeline(conf, starriver.PipelineStatusInit, make(map[string]starriver.TaskStatus))
+	return core.BuildPipeline(conf, starriver.PipelineStatusInit, nil)
 }
 
 // Rebuild  a pipeline from a snapshot
@@ -106,16 +107,20 @@ func (re *RiverEngine) CronRun(spec string, pipelineConf starriver.PipelineConf,
 		}
 		dataContext := NewDataContext(context.Background(), pipeline, data)
 		result := re.Run(dataContext, pipeline)
-		dataContext.Infof("[Cron]spec=%q, pipeline=%q, data=%+v, result=%+v", spec, pipeline.GetName(), data, result)
+		dataContext.Infof("[Cron] spec=%q pipeline=%q status=%s error=%v", spec, pipeline.GetName(), result.Status, result.Error)
 	})
-	logrus.Infof("[Cron]AddFunc, spec=%q, pipeline=%q, entryID=%q, err=%v", spec, pipelineConf.Name, entryID, err)
+	if err != nil {
+		logrus.Errorf("[Cron] spec=%q: %v", spec, err)
+		return
+	}
+	logrus.Infof("[Cron] spec=%q pipeline=%q entryID=%d", spec, pipelineConf.Name, entryID)
 	re.cronClient.Start()
 }
 
-func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver.Pipeline) starriver.Result {
+func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver.Pipeline) (result starriver.Result) {
 	defer func() {
 		if re.EventHandler != nil {
-			switch pipeline.GetStatus() {
+			switch result.Status {
 			case starriver.PipelineStatusBlocked:
 				re.EventHandler.OnBlocked(dataContext)
 			default:
@@ -131,8 +136,13 @@ func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver
 			re.EventHandler.OnStart(dataContext)
 		}
 	}
-	re.Semaphore.Acquire()
-	defer re.Semaphore.Release()
+	select {
+	case re.Semaphore <- struct{}{}:
+		defer re.Semaphore.Release()
+	case <-dataContext.Done():
+		dataContext.Release()
+		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: dataContext.Err()}
+	}
 	return pipeline.Run(dataContext)
 }
 
