@@ -1,0 +1,204 @@
+# StarRiver
+
+[English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+
+StarRiver は、有向非巡回グラフ（DAG）としてワークフローを構築・実行する Go SDK です。YAML、JSON、または Go の設定からワークフローを定義し、組み込みタスクや独自タスクを組み合わせて、依存関係のないタスクを並行実行できます。
+
+## 主な機能
+
+- DAG の検証と依存関係に基づくタスク実行
+- 条件付きエッジ、`@any` による合流、`@not` によるフォールバック
+- パイプラインごとの並行数、タスクタイムアウト、キャンセル、スナップショット
+- 型付きパラメーターと出力を持つ独自コンポーネント
+- `Loop` による回数制限付き反復と `SubPipeline` による子ワークフロー
+- ブロックされたワークフローのスナップショット復元
+
+循環参照を含むグラフは拒否されます。有限回の反復には `Loop` を、再利用可能な子グラフには `SubPipeline` を使用してください。
+
+## 必要環境
+
+Go 1.21.5 以降が必要です。次のコマンドはリポジトリのルートで実行します。
+
+```sh
+go build ./...
+go test ./...
+go run ./sample -config sample/loop.yml
+```
+
+ループのサンプルは外部サービスを使いません。既定の `sample/demo.yml` は ChatGPT 互換 API を呼び出すため、有効なトークンが必要です。
+
+## ワークフローの実行
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "os"
+
+    "github.com/thanksloving/starriver/flow"
+)
+
+func main() {
+    raw, err := os.ReadFile("sample/loop.yml")
+    if err != nil { panic(err) }
+
+    conf, err := flow.LoadPipelineByYaml(string(raw))
+    if err != nil { panic(err) }
+
+    pipeline, err := flow.NewPipeline(*conf)
+    if err != nil { panic(err) }
+
+    dataContext := flow.NewDataContext(context.Background(), pipeline, nil)
+    engine := flow.NewRiverEngine()
+    defer engine.Destroy()
+
+    result := engine.Run(dataContext, pipeline)
+    if result.Error != nil { panic(result.Error) }
+    fmt.Printf("status=%s data=%v\n", result.Status, result.Data)
+}
+```
+
+JSON を使う場合は `flow.LoadPipelineByJson` を呼び出します。独立した実行ごとに新しい Pipeline と DataContext を作成してください。RiverEngine は再利用できます。完了した Pipeline インスタンスは再実行できません。
+
+## ワークフローの構成
+
+以下の `LoadProfile` と `CheckPremium` は説明用の独自コンポーネントです。使用前に登録してください。
+
+パイプラインにはルートノードが一つ必要で、タスク ID は一意でなければなりません。独立した分岐を作る場合は、依存関係を持たない `"@any"` を共通ルートとして使用できます。各タスクは依存先の完了後に実行されます。通常のタスクは、すべての依存先と条件が成功した場合に実行されます。
+
+```yaml
+name: account_check
+concurrency: 8
+timeout: 30s
+result: [decision]
+pipeline:
+  - task: start
+    name: "@any"
+
+  - task: profile
+    name: LoadProfile
+    depends:
+      - task: start
+
+  - task: premium
+    name: CheckPremium
+    depends:
+      - task: profile
+        condition:
+          key: user_level
+          operator: in
+          value: [C4, C5]
+        properties:
+          source: workflow
+```
+
+条件演算子は `in`、`==`、`!=`、`>`、`<`、`>=`、`<=` です。従来の `type` キーも `operator` の別名として使用できます。`in` の値にはリストを指定します。数値は Go と JSON の型をまたいで値を比較します。等値判定では文字列と数値を区別します。
+
+タスクがデータを取得する順序は次のとおりです。
+
+1. 入力エッジのプロパティ
+2. 依存先タスクの出力
+3. 共有 DataContext
+
+複数の依存先が同じキーを出力する場合、タスク ID の辞書順で最初の値が使用されます。同じ共有キーへの同時書き込みを避けるか、依存関係で実行順を指定してください。パイプラインの結果は、まず末端タスクの出力を検索し、次に共有データを検索します。
+
+## 分岐とタスク設定
+
+| 設定 | 動作 |
+| --- | --- |
+| `@any` | 依存先のうち一つ以上が成功すれば通過します。すべて失敗した場合は、その失敗が結果に残ります。 |
+| `@not` | 依存先は一つだけ指定できます。そのタスクが実際に失敗した場合に通過します。スキップ、条件不一致、ブロックでは発動しません。 |
+| `skip_execution` | 依存条件を満たしたうえで、コンポーネントを実行せず後続へ進みます。 |
+| `always_pass` | タスクが失敗しても後続へ進みます。タスク状態には失敗が記録されます。ブロック状態は復元が必要です。 |
+| `abort_if_error` | エラーレベルの失敗時にパイプラインをキャンセルします。 |
+| `timeout` | パイプラインまたはタスクの期限を設定します。タスクの値はコンポーネント既定値より優先され、親コンテキストの期限も適用されます。 |
+
+パイプラインごとの既定並行数は 10 です。コンポーネントは `DataContext.Done()` を監視し、外部 API 呼び出しにもコンテキストを渡してください。キャンセルを無視する Go の処理を強制終了することはできません。
+
+## ループと子ワークフロー
+
+`Loop` は各項目について子パイプラインを順番に実行します。スライスまたは配列を `Items` に渡すと、順序を維持した `Results` を返します。現在の値は `loop_item`、0 始まりの位置は `loop_index` です。名前は `ItemKey` と `IndexKey` で変更できます。`MaxLoop` は実行回数を制限し、0 の場合は追加制限なしです。`BreakOnError` は既定で有効です。無効にすると失敗した項目は `nil` として結果に残ります。
+
+`SubPipeline` は子パイプラインを一度実行し、その設定で指定した結果を `Result` の下に返します。両コンポーネントは、インラインまたは Go で定義した `PipelineConf` と任意の `InputData` を受け取ります。子ワークフローは独自のデータコンテキストと並行数を持ち、親のキャンセルを引き継ぎます。相互にネストすることもできます。
+
+`sample/loop.yml` は `a`、`b`、`c` を抽出し、最初の二項目について子ワークフローを実行します。
+
+```sh
+go run ./sample -config sample/loop.yml
+```
+
+子タスクがブロックされると、親タスクがチェックポイントを保存します。再開時には完了済みの反復を保持し、ブロックした反復から続けます。再開中はワークフロー定義と項目の順序を維持してください。子ワークフローのチェックポイントには JSON シリアライズが使われます。
+
+## ブロックと再開
+
+外部対応が必要な場合、コンポーネントは `helper.NewBlockedResponse()` または `helper.NewBlockedDataResponse(data)` を返せます。返されたタスク状態とデータスナップショットを保存し、外部条件が整った後でパイプラインを再構築します。
+
+```go
+if result.Status == starriver.PipelineStatusBlocked {
+    store := flow.NewSharedDataStore()
+    if err := store.Unmarshal(result.Snapshot); err != nil { panic(err) }
+
+    dataContext, resumed, err := flow.Rebuild(
+        context.Background(), *conf, result.State, store, nil,
+    )
+    if err != nil { panic(err) }
+    result = engine.Run(dataContext, resumed)
+}
+```
+
+`Rebuild` に新しい初期データを渡すと、復元した共有データの値を上書きできます。完了済みタスクは再実行されません。既定の JSON スナップショットでは動的な数値が `float64` として復元され、大きな整数の精度が失われる場合があります。Codec を変更する場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` でストアを作成し、`flow.SetSharedDataStore(store)` で注入します。
+
+## コンポーネントの作成
+
+コンポーネントは `starriver.Executable` を実装します。設定パラメーターが必要な場合は `WithParameters` も実装してください。`ParameterNew` は呼び出しごとに新しい構造体ポインターを返す必要があります。
+
+```go
+package example
+
+import (
+    "github.com/thanksloving/starriver"
+    "github.com/thanksloving/starriver/helper"
+    "github.com/thanksloving/starriver/registry"
+)
+
+type greeting struct{ helper.SkeletonWithParameter }
+type greetingParams struct {
+    Name string
+    Prefix string `default:"Hello"`
+}
+
+func (g *greeting) Execute(dc starriver.DataContext, value interface{}) starriver.Response {
+    p := value.(*greetingParams)
+    return helper.NewSuccessDataResponse(map[string]interface{}{
+        "line": p.Prefix + " " + p.Name,
+    })
+}
+
+func init() {
+    registry.Register("Greeting", "あいさつを作成", func(id string) starriver.Executable {
+        return &greeting{helper.NewSkeletonWithParameter(id, greetingParams{})}
+    }, registry.Input([]starriver.InputParam{{Key: "Name", Required: true}}),
+        registry.Output(map[string]starriver.OutputValue{
+            "line": {Desc: "あいさつ文"},
+        }))
+}
+```
+
+Pipeline を構築する前に、プロセス内でコンポーネントを登録してください。`registry.Namespace("example")` で名前空間を設定し、タスクの `namespace` に指定できます。パラメーター型は `literal`、`variable`、`complex`（配列）、`mapping`（マップ）です。必須の変数が存在しない場合はエラーになります。任意のフック `Before`、`After`、`OnSuccess`、`OnFailure` のシグネチャは [`types.go`](types.go) にあります。
+
+## スケジューリング
+
+`engine.CronRun(spec, conf, data)` は実行ごとに新しいパイプラインを作成してスケジュールします。StarRiver の cron 式は秒を含む6フィールド形式です。エンジンが不要になったら `engine.Destroy()` を呼び出してください。
+
+## ディレクトリ構成
+
+- `flow/` はワークフロー設定の読み込みとエンジン API を提供します。
+- `internal/core/` はパイプラインを構築・実行します。
+- `internal/dag/` は依存関係を検証し、実行可能なタスクをスケジュールします。
+- `repository/` は組み込みコンポーネントを格納します。
+- `registry/` は組み込みおよび独自コンポーネントを登録します。
+- `sample/` は実行可能な YAML サンプルを格納します。
+
+DAG 実装は [HashiCorp Terraform](https://github.com/hashicorp/terraform/tree/main/internal/dag) を基にしています。

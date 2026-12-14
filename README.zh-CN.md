@@ -1,0 +1,199 @@
+# StarRiver
+
+[English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
+
+StarRiver（星河）是一个基于有向无环图（DAG）的 Go 流程编排 SDK。通过 YAML、JSON 或 Go 配置组合内置组件和自定义组件，按依赖关系并发执行。
+
+## 基本概念
+* 流程（Pipeline）：即整个流程，由一个又一个的任务根据依赖关系组合而成。
+* 任务（Task）：每个流程中的一个节点，执行某个业务逻辑。可能有直接输出也可能没有输出。结果可以放置到工作台上，供其他任意任务使用。
+* 节点（Node）：流程中的节点，系统当前提供了两种特殊的内置节点。`@any`（任意依赖满足）节点和 `@not`（单个依赖失败）节点。
+* 组件（Component）：用户自定义的任务节点，通过实现一系列特殊的接口即可自由添加到流程中。
+* 边（Edge）：流程中的依赖关系。每条边都有方向，Source → Target，表示 Target依赖 Source 成功执行才可执行。同时每条边还可以携带属性。
+* 工作台（DataContext）：流程中的节点想要获取数据时，从工作台获取；若有输出供其他节点使用，也需要将其设置到工作台中。
+
+## 设计思想
+
+![1.png](docs/1.png)
+
+## 逻辑关系
+### ANY 或关系
+当某个（或多个）task 有多个前置的依赖 task，且它并不要求所有的前置依赖都成功，只要有一个成功即可执行。那可以使用系统提供的 Any 节点，这个节点不做任何的业务逻辑，只在依赖的节点有任一成功时，将自身也标记为成功，以便流程继续执行。
+
+![2.png](docs/2.png)
+
+### AND 与关系
+多个依赖必须全部满足时，系统默认支持，未引入任何内置节点。
+
+![3.png](docs/3.png)
+
+### Not 非关系
+当唯一的依赖节点执行失败时，进入降级分支。
+
+![4.png](docs/4.png)
+
+对应的逻辑如下。
+```
+if A then
+   D
+else if C then
+   D
+```
+## 执行数据获取
+每个节点获取数据的地方有三个。
+* 边属性
+* 依赖节点输出
+* 工作台共享数据
+
+![5.png](docs/5.png)
+
+每个节点可以通过 DataContext 获取指定的数据，整个数据获取流程如下：
+1. 数据会优先从依赖的边的属性获取，若未获取，则进入2
+2. 从上个节点的输出结果中获取，若未获取，则进入3
+3. 从工作台共享数据中获取。
+
+如果多个上游提供同名属性或输出，同一优先级按上游任务 ID 字典序取第一个。流程结果先查叶子节点的输出，再查共享数据。并发任务写入同一共享键时应自行建立依赖来指定先后顺序。
+
+## 条件选择与调度
+
+每个流程保留一个根节点。多个独立任务可以共同依赖一个无前置依赖的 `"@any"` 根节点。任务 ID 必须唯一，禁止自引用、环和重复依赖。内置节点名以 `@` 开头，在 YAML 中需要加引号。
+
+```yaml
+depends:
+  - task: profile
+    condition:
+      key: user_level
+      operator: in
+      value: [C4, C5]
+    properties:
+      channel: app
+```
+
+条件只读取本条边的属性、对应上游输出和共享数据。支持 `in`、`==`、`!=`、`>`、`<`、`>=` 和 `<=`。旧配置的 `type` 仍可作为 `operator` 的别名。`in` 要求列表。数字按数值比较，等值判断区分数字和字符串。
+
+| 场景 | 处理方式 |
+| --- | --- |
+| 普通依赖 | 所有依赖通过且条件满足才执行。未命中分支及其普通后继标为 `skipped` |
+| `@any` | 等各上游返回后，只要一条依赖通过即可放行。全部失败时保留错误 |
+| `@not` | 只接受一个依赖，实际失败才触发降级。条件未命中和阻塞都不会触发降级 |
+| `skip_execution: true` | 依赖满足时跳过组件执行，向下游放行 |
+| `always_pass: true` | 保留任务真实状态，失败仍放行，阻塞仍需恢复 |
+| `abort_if_error: true` | 遇到未被 `always_pass` 放行的错误时取消本次流程 |
+| `blocked` | 仍需等待的后继保持 `init`。保存快照后才能恢复 |
+
+`concurrency` 为每个流程的并发上限，默认 10。任务超时从派发时开始，任务配置优先于注册时的默认超时，仍受父流程期限约束。YAML 可写 `timeout: 2s`，JSON 支持时长字符串和整数纳秒。组件应监听 `dc.Done()`，并把上下文传给外部请求。Go 无法强制终止忽略取消信号的业务代码。
+
+## 快速运行
+
+使用 Go 1.21.5 或更新版本，在仓库根目录运行。
+
+```sh
+go build ./...
+go test ./...
+go run ./sample -config sample/loop.yml
+```
+
+[离线示例](sample/loop.yml) 用 `RegExp` 提取三个字符，再由 `Loop` 取前两项。每轮通过 `SubPipeline` 调用模板，得到 `0=a` 和 `1=b`。不带参数的 `go run ./sample` 使用 [demo.yml](sample/demo.yml)，其中的 ChatGPT 步骤需要外部服务和有效令牌。请保留仓库中的占位符。
+
+```go
+// 需要导入 context、os 和 github.com/thanksloving/starriver/flow。
+raw, err := os.ReadFile("sample/loop.yml")
+if err != nil { panic(err) }
+conf, err := flow.LoadPipelineByYaml(string(raw)) // JSON 使用 flow.LoadPipelineByJson
+if err != nil { panic(err) }
+p, err := flow.NewPipeline(*conf)
+if err != nil { panic(err) }
+dc := flow.NewDataContext(context.Background(), p, nil)
+engine := flow.NewRiverEngine()
+defer engine.Destroy()
+result := engine.Run(dc, p)
+if result.Error != nil { panic(result.Error) }
+```
+
+每次独立执行都用同一份配置新建 Pipeline 和 DataContext。引擎可复用。流程实例携带任务状态，重复运行已结束的实例会返回错误。`engine.CronRun(spec, *conf, data)` 使用含秒的六字段表达式，每次触发独立构建流程。
+
+## 循环与子流程
+
+需要重复处理一组输入时使用 `Loop`，需要复用一段有独立工作台的子图时使用 `SubPipeline`。两者可以嵌套，子图内部仍按 DAG 校验和调度。下面的循环会依次产生 `hello A` 和 `hello B`。
+
+```yaml
+name: greetings
+result: [Results]
+pipeline:
+  - task: greet
+    name: Loop
+    config:
+      params:
+        - {name: Items, type: literal, literal: [A, B]}
+        - name: PipelineConf
+          type: literal
+          literal:
+            result: [line]
+            pipeline:
+              - task: render
+                name: Template
+                config:
+                  params:
+                    - {name: Template, type: literal, literal: 'hello {{ str "loop_item" }}'}
+                    - {name: OutputKey, type: literal, literal: line}
+```
+
+- 两个组件都接受 `PipelineConf` 和可选的 `InputData`。前者可用内联配置或 Go 配置对象，后者把显式选择的数据放到子工作台。子流程继承取消信号，拥有自己的超时和并发限制。`SubPipeline` 将子流程声明的 `result` 放入 `Result`。
+- `Loop` 接受数组或切片 `Items`，按输入顺序串行运行，输出 `Results`。键名默认为 `loop_item` 和从零开始的 `loop_index`，可用 `ItemKey`、`IndexKey` 修改。`MaxLoop` 为 0 时遍历全部，正数限制次数。
+- `BreakOnError` 默认开启。设为 `false` 时，失败项在结果中占一个 `nil` 位置。配置构建错误仍会终止循环。子流程阻塞时，父流程保存当前子流程和已完成的结果，恢复后从当前项继续。恢复时应保持流程定义和输入列表顺序不变。
+- 任意回边和无限循环会破坏依赖就绪判断及恢复语义。当前采用有限遍历，每次迭代独立构建子流程。
+
+## 阻塞与恢复
+
+组件可返回 `helper.NewBlockedResponse()`，也可以用 `helper.NewBlockedDataResponse(data)` 存放本节点的恢复数据。保存 `result.State` 和 `result.Snapshot`，恢复时使用同一份配置。已完成任务不会重跑。可通过 `initialData` 覆盖父流程工作台中的数据。
+
+```go
+if result.Status == starriver.PipelineStatusBlocked {
+    store := flow.NewSharedDataStore()
+    if err := store.Unmarshal(result.Snapshot); err != nil { panic(err) }
+    dc, resumed, err := flow.Rebuild(context.Background(), *conf, result.State, store, nil)
+    if err != nil { panic(err) }
+    result = engine.Run(dc, resumed)
+    if result.Error != nil { panic(result.Error) }
+}
+```
+
+默认快照使用 JSON，动态数字恢复为 `float64`，大整数可能失去精度。父流程可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 并通过 `flow.SetSharedDataStore(store)` 注入。嵌套子流程的检查点使用 JSON，数据需要能被 JSON 序列化。快照序列化失败时返回 `failure` 和具体错误。
+
+## 自定义组件
+
+组件实现 `starriver.Executable` 的 `ID()` 和 `Execute`。需要参数时实现 `ParameterNew() interface{}`，每次返回新的结构体指针。可嵌入 `helper.SkeletonWithParameter` 提供这两个辅助方法。
+
+```go
+package example
+
+import (
+    "github.com/thanksloving/starriver"
+    "github.com/thanksloving/starriver/helper"
+    "github.com/thanksloving/starriver/registry"
+)
+
+type greeting struct{ helper.SkeletonWithParameter }
+type input struct {
+    Name string
+    Prefix string `default:"Hello"`
+}
+
+func (g *greeting) Execute(dc starriver.DataContext, param any) starriver.Response {
+    p := param.(*input)
+    return helper.NewSuccessDataResponse(map[string]any{"line": p.Prefix + " " + p.Name})
+}
+
+func init() {
+    registry.Register("Greeting", "生成问候语", func(id string) starriver.Executable {
+        return &greeting{helper.NewSkeletonWithParameter(id, input{})}
+    }, registry.Input([]starriver.InputParam{{Key: "Name", Required: true}, {Key: "Prefix"}}),
+        registry.Output(map[string]starriver.OutputValue{"line": {Desc: "问候语"}}))
+}
+```
+
+`config.params` 中的 `name` 对应导出的 Go 字段名。`literal` 提供固定值，`variable` 从工作台取值，`complex` 递归构造数组，`mapping` 递归构造映射。变量缺失时保留默认值，配置 `required: true` 可令缺失参数报错。组件可调用 `dc.Set(key, value)` 共享数据，或通过返回值只向直接后继输出。
+
+注册时可指定 `registry.Namespace("demo")`，任务需配置对应的 `namespace`。内置组件可参考 [template.go](repository/template.go) 和 [init.go](repository/init.go)。可选回调包括 `Before(dc)`、`After(dc, resp)`、`OnSuccess(dc, data)`、`OnFailure(dc, err)`，签名见 [types.go](types.go)。
+
+DAG 代码基于 [HashiCorp Terraform DAG](https://github.com/hashicorp/terraform/tree/main/internal/dag) 修改。
