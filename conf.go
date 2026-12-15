@@ -1,6 +1,7 @@
 package starriver
 
 import (
+	"bytes"
 	"encoding/json"
 	"time"
 
@@ -69,7 +70,7 @@ func (d *Depend) UnmarshalYAML(n *yaml.Node) error {
 
 func (d *Depend) UnmarshalJSON(data []byte) error {
 	var w dependWire
-	if err := json.Unmarshal(data, &w); err != nil {
+	if err := decodeConfig(data, &w); err != nil {
 		return err
 	}
 	d.decode(w)
@@ -101,7 +102,7 @@ func (p *PipelineConf) UnmarshalJSON(data []byte) error {
 		*plain
 		Timeout *duration `json:"timeout"`
 	}{(*plain)(p), (*duration)(p.Timeout)}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := decodeConfig(data, &wire); err != nil {
 		return err
 	}
 	p.Timeout = (*time.Duration)(wire.Timeout)
@@ -114,9 +115,16 @@ func (t *TaskConfigure) UnmarshalJSON(data []byte) error {
 		*plain
 		Timeout *duration `json:"timeout"`
 	}{(*plain)(t), (*duration)(t.Timeout)}
-	if err := json.Unmarshal(data, &wire); err != nil {
+	if err := decodeConfig(data, &wire); err != nil {
 		return err
 	}
 	t.Timeout = (*time.Duration)(wire.Timeout)
 	return nil
+}
+
+// Keep numbers in dynamic literals, edge properties and nested configs exact.
+func decodeConfig(data []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(dst)
 }

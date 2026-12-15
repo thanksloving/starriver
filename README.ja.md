@@ -115,13 +115,13 @@ pipeline:
 | `abort_if_error` | エラーレベルの失敗時にパイプラインをキャンセルします。 |
 | `timeout` | パイプラインまたはタスクの期限を設定します。タスクの値はコンポーネント既定値より優先され、親コンテキストの期限も適用されます。 |
 
-パイプラインごとの既定並行数は 10 です。コンポーネントは `DataContext.Done()` を監視し、外部 API 呼び出しにもコンテキストを渡してください。キャンセルを無視する Go の処理を強制終了することはできません。
+`concurrency` の既定値は 10 です。実行中のタスクには自身とすべての親パイプラインの上限が適用されます。タイムアウト後もコンポーネントが終了するまで実行枠を保持します。`dc.Done()` を監視し、外部呼び出しにもコンテキストを渡してください。枠の空きを待つ時間も制限するには、パイプラインに期限を設定します。
 
 ## ループと子ワークフロー
 
 `Loop` は各項目について子パイプラインを順番に実行します。スライスまたは配列を `Items` に渡すと、順序を維持した `Results` を返します。現在の値は `loop_item`、0 始まりの位置は `loop_index` です。名前は `ItemKey` と `IndexKey` で変更できます。`MaxLoop` は実行回数を制限し、0 の場合は追加制限なしです。`BreakOnError` は既定で有効です。無効にすると失敗した項目は `nil` として結果に残ります。
 
-`SubPipeline` は子パイプラインを一度実行し、その設定で指定した結果を `Result` の下に返します。両コンポーネントは、インラインまたは Go で定義した `PipelineConf` と任意の `InputData` を受け取ります。子ワークフローは独自のデータコンテキストと並行数を持ち、親のキャンセルを引き継ぎます。相互にネストすることもできます。
+`SubPipeline` は子パイプラインの結果を `Result` に格納します。どちらも `PipelineConf` と任意の `InputData` を受け取ります。静的な子定義はループが空でも構築時に検証されます。各反復では実行計画を再利用し、実行インスタンスとストアを新しく作成します。ネストの上限は 32 階層です。
 
 `sample/loop.yml` は `a`、`b`、`c` を抽出し、最初の二項目について子ワークフローを実行します。
 
@@ -129,7 +129,7 @@ pipeline:
 go run ./sample -config sample/loop.yml
 ```
 
-子タスクがブロックされると、親タスクがチェックポイントを保存します。再開時には完了済みの反復を保持し、ブロックした反復から続けます。再開中はワークフロー定義と項目の順序を維持してください。子ワークフローのチェックポイントには JSON シリアライズが使われます。
+子タスクがブロックされると親がチェックポイントを保存します。定義と項目の順序を変えずに復元すると、その項目から再開できます。`BreakOnError` が無効でもチェックポイントの失敗時にはループを中止します。子は親のキャンセル、ロガー、組み込みストアのコーデックを引き継ぎます。子のイベントを受け取るにはデータコンテキストに `flow.SetChildEventHandler(handler)` を指定します。
 
 ## ブロックと再開
 
@@ -148,7 +148,9 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
-`Rebuild` に新しい初期データを渡すと、復元した共有データの値を上書きできます。完了済みタスクは再実行されません。既定の JSON スナップショットでは動的な数値が `float64` として復元され、大きな整数の精度が失われる場合があります。Codec を変更する場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` でストアを作成し、`flow.SetSharedDataStore(store)` で注入します。
+タスク状態とスナップショットを対で保存してください。`Rebuild` はタスク状態と定義を照合し、完了済みタスクの分岐判定を維持します。共有データは初期データで上書きできます。旧形式でスキップや失敗の判定を復元できない場合は `errors.Is(err, flow.ErrCheckpoint)` でエラーを判別できます。
+
+JSON 設定と既定のスナップショットで動的な数値は `json.Number` として読み込まれます。別のコーデックを使う場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` で作成したストアを `flow.SetSharedDataStore(store)` で指定します。独自ストアでは `NewChildStore() starriver.SharedDataStore` を実装して子専用のストアを作成できます。
 
 ## コンポーネントの作成
 
@@ -186,11 +188,13 @@ func init() {
 }
 ```
 
-Pipeline を構築する前に、プロセス内でコンポーネントを登録してください。`registry.Namespace("example")` で名前空間を設定し、タスクの `namespace` に指定できます。パラメーター型は `literal`、`variable`、`complex`（配列）、`mapping`（マップ）です。必須の変数が存在しない場合はエラーになります。任意のフック `Before`、`After`、`OnSuccess`、`OnFailure` のシグネチャは [`types.go`](types.go) にあります。
+構築前にコンポーネントを登録します。登録内容はその実行中、子を含めて固定されます。`registry.Namespace("example")` で設定した名前空間はタスクの `namespace` に指定できます。
+
+パラメーター型は `literal`、`variable`、`complex`（配列）、`mapping`（マップ）です。必須入力、名前の重複、リテラルの型は構築時に検証します。必須変数が見つからない場合は実行時にエラーになります。任意のフック `Before`、`After`、`OnSuccess`、`OnFailure` の定義は [types.go](types.go) にあります。
 
 ## スケジューリング
 
-`engine.CronRun(spec, conf, data)` は実行ごとに新しいパイプラインを作成してスケジュールします。StarRiver の cron 式は秒を含む6フィールド形式です。エンジンが不要になったら `engine.Destroy()` を呼び出してください。
+`engine.Schedule(spec, *conf, data)` は登録エラーを返し、起動のたびに新しいパイプラインを作成します。秒を含む 6 フィールドの cron 式を指定します。`CronRun` は登録エラーをログに記録します。停止するには `engine.Destroy()` を呼び出します。
 
 ## ディレクトリ構成
 

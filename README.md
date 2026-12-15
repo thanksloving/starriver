@@ -116,13 +116,13 @@ If multiple upstream tasks provide the same key, the first task ID in lexical or
 | `abort_if_error` | Cancels the pipeline after an error-level failure. |
 | `timeout` | Sets a pipeline or task deadline. Task timeout overrides the component default and remains bounded by the parent context. |
 
-The default per-pipeline concurrency is 10. A component should observe `DataContext.Done()` and pass its context to external calls. Go cannot forcibly stop component code that ignores cancellation.
+`concurrency` defaults to 10. Running tasks count against both their own and their ancestors’ limits. A timed-out component holds its slot until it returns. Observe `dc.Done()` and pass the task context to external calls. Set a pipeline timeout to bound waits for busy slots.
 
 ## Loops and nested workflows
 
 `Loop` runs a child pipeline once per item in order. It accepts any slice or array, returns an ordered `Results` list, and exposes the current value as `loop_item` and its zero-based position as `loop_index`. `ItemKey` and `IndexKey` change those names. `MaxLoop` limits the number of iterations, with zero meaning no additional limit. `BreakOnError` defaults to true. When false, a failed iteration occupies a `nil` result slot.
 
-`SubPipeline` runs one child pipeline and returns its configured result under `Result`. Both components accept an inline or Go-defined `PipelineConf` and optional `InputData`. Child workflows have their own data context and concurrency limit, inherit parent cancellation, and can be nested.
+`SubPipeline` runs a child workflow and returns its declared output under `Result`. Both components accept `PipelineConf` and optional `InputData`. StarRiver validates static child definitions at build time, even for empty loops. Each iteration reuses the plan with fresh executors and a separate store. Nesting is limited to 32 levels.
 
 Example: `sample/loop.yml` extracts `a`, `b`, and `c`, then runs the child workflow for the first two items.
 
@@ -130,7 +130,7 @@ Example: `sample/loop.yml` extracts `a`, `b`, and `c`, then runs the child workf
 go run ./sample -config sample/loop.yml
 ```
 
-A blocked child saves a checkpoint with the parent task. On resume, completed iterations remain complete and the blocked iteration continues. Keep the workflow definition and item order stable while resuming. Child checkpoints use JSON serialization.
+A blocked child saves a checkpoint with its parent. Resume with the same definition and item order to continue at the blocked item. Checkpoint errors stop the loop even when `BreakOnError` is false. Child workflows inherit cancellation, logging and the built-in store’s codec. Use `flow.SetChildEventHandler(handler)` on the data context to observe child runs.
 
 ## Blocked workflows and resume
 
@@ -149,7 +149,9 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
-You may pass new initial data to `Rebuild` to override values in the restored shared store. Finished tasks are not executed again. The default JSON snapshot can restore dynamic numbers as `float64` and may lose precision for large integers. To change the codec, create a store with `flow.NewSharedDataStore(flow.WithCodec(codec))` and inject it with `flow.SetSharedDataStore(store)`.
+Pass overrides as initial data to `Rebuild`. It verifies task states and the workflow definition before resuming. Completed tasks keep their original routing decisions. Older snapshots with ambiguous skips or failures return `flow.ErrCheckpoint` through `errors.Is`. Store each state and snapshot together.
+
+JSON configuration and the default snapshot codec preserve dynamic numbers as `json.Number`. Use `flow.NewSharedDataStore(flow.WithCodec(codec))` with `flow.SetSharedDataStore(store)` for another codec. Custom stores may implement `NewChildStore() starriver.SharedDataStore` to supply isolated child stores.
 
 ## Write a component
 
@@ -190,11 +192,13 @@ func init() {
 }
 ```
 
-Register a component in the process before building a pipeline. An optional namespace can be set with `registry.Namespace("example")` and referenced by the task's `namespace` field. Parameter types are `literal`, `variable`, `complex` (array), and `mapping` (map). A required missing variable is an error. Optional hooks are `Before`, `After`, `OnSuccess`, and `OnFailure`; their signatures are defined in [`types.go`](types.go).
+Register components before building the pipeline. Each build captures the registered factories for its entire run. Use `registry.Namespace("example")` and the task’s `namespace` field to scope a name.
+
+Parameters support `literal`, `variable`, `complex` (array) and `mapping` (map). The builder checks required inputs, duplicate names and literal types. Missing required variables fail at execution time. See [types.go](types.go) for the optional `Before`, `After`, `OnSuccess` and `OnFailure` hooks.
 
 ## Scheduling
 
-`engine.CronRun(spec, conf, data)` schedules a new pipeline instance for each run. StarRiver uses a six-field cron expression that includes seconds. Call `engine.Destroy()` when the engine is no longer needed.
+`engine.Schedule(spec, *conf, data)` returns registration errors and creates a new pipeline on each trigger. Use a six-field cron expression including seconds. `CronRun` logs registration errors. Call `engine.Destroy()` to stop scheduling.
 
 ## Project layout
 

@@ -12,13 +12,8 @@ import (
 type Graph struct {
 	vertices  Set
 	edges     Set
-	downEdges map[interface{}]Set
-	upEdges   map[interface{}]Set
-}
-
-// Subgrapher allows a Vertex to be a Graph itself, by returning a Grapher.
-type Subgrapher interface {
-	Subgraph() Grapher
+	downEdges map[string]Set
+	upEdges   map[string]Set
 }
 
 type Grapher interface {
@@ -170,10 +165,7 @@ func (g *Graph) upEdgesNoCopy(v Vertex) Set {
 	return g.upEdges[v.ID()]
 }
 
-// Connect adds an edge with the given source and target. This is safe to
-// call multiple times with the same value. Note that the same value is
-// verified through pointer equality of the vertices, not through the
-// value of the edge itself.
+// Connect adds at most one edge per source and target ID pair.
 func (g *Graph) Connect(edge Edge) {
 	g.init()
 
@@ -318,9 +310,9 @@ func (g *Graph) init() {
 		g.edges = make(Set)
 	}
 	if g.downEdges == nil {
-		g.downEdges = make(map[interface{}]Set)
+		g.downEdges = make(map[string]Set)
 	}
 	if g.upEdges == nil {
-		g.upEdges = make(map[interface{}]Set)
+		g.upEdges = make(map[string]Set)
 	}
 }

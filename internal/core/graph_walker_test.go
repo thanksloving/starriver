@@ -51,15 +51,15 @@ func (p *mockPipeline) Env(key string) (interface{}, bool) { return nil, false }
 
 func TestGraphWalker_Callback_ContextDone(t *testing.T) {
 	p := &mockPipeline{}
-	walker := &GraphWalker{Pipeline: p}
 	ctx, cancel := context.WithCancel(context.Background())
 	dc := NewDataContext(ctx, p, nil)
 	defer dc.Release()
 	cancel()
 	exec := &mockExecutable{called: make(chan struct{})}
+	walker := &GraphWalker{Pipeline: p, executors: map[string]starriver.Executable{exec.ID(): exec}}
 	resp := walker.callback(dc, exec)
-	assert.False(t, resp.IsPass())
-	assert.ErrorIs(t, resp.GetError(), context.Canceled)
+	assert.False(t, resp.Pass)
+	assert.ErrorIs(t, resp.Err, context.Canceled)
 	select {
 	case <-exec.called:
 		t.Fatal("started a cancelled task")

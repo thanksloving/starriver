@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -96,7 +97,9 @@ func assignParameter(field reflect.Value, value any) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(data, field.Addr().Interface())
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(field.Addr().Interface())
 }
 
 func (ap *assembleParam) getValue(dataContext starriver.DataContext, paramConfig starriver.Param) (val interface{}, err error) {

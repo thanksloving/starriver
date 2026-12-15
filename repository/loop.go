@@ -29,6 +29,8 @@ type (
 
 var _ starriver.Executable = (*loopComponent)(nil)
 
+func (*loopComponent) ChildPipelineParameter() string { return "PipelineConf" }
+
 func registerLoop() {
 	registry.Register("Loop", "循环节点，对数组中的每个元素执行一个子流程",
 		func(id string) starriver.Executable {
@@ -127,7 +129,7 @@ func (l *loopComponent) Execute(dc starriver.DataContext, param interface{}) sta
 		maps.Copy(input, p.InputData)
 		input[itemKey], input[indexKey] = p.Items[i], i
 		requestID := fmt.Sprintf("%s-loop-%d", dc.GetRequestID(), i)
-		result, err := runChild(dc, p.PipelineConf, input, requestID, checkpoint)
+		result, err := runChild(dc, l.ID(), p.PipelineConf, input, requestID, checkpoint)
 		if err != nil {
 			return helper.NewErrorResponse(fmt.Errorf("loop index %d: %w", i, err))
 		}

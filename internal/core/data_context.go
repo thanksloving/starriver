@@ -21,6 +21,7 @@ type (
 		ctx       context.Context
 		cancel    context.CancelFunc
 
+		childEvents     starriver.EventHandler
 		pipeline        starriver.Pipeline
 		SharedDataStore starriver.SharedDataStore
 		Logger          starriver.Logger
@@ -51,6 +52,8 @@ func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialDat
 	if sc.SharedDataStore == nil {
 		sc.SharedDataStore = builtin.NewSharedDataStore()
 	}
+	factory, _ := sc.SharedDataStore.(childStoreFactory)
+	sc.ctx = context.WithValue(sc.ctx, childOptionsKey{}, childOptions{logger: sc.Logger, store: factory, events: sc.childEvents})
 	sc.pipeline = pipeline
 	sc.requestID = fmt.Sprintf("%s#%s", pipeline.GetName(), sc.requestID)
 	sc.Configure(pipeline.GetName(), sc.requestID)
@@ -140,3 +143,5 @@ func (dc *dataContext) WithTimeout(timeout time.Duration) context.CancelFunc {
 	dc.ctx, cancel = context.WithTimeout(dc.ctx, timeout)
 	return cancel
 }
+
+func (dc *dataContext) Store() starriver.SharedDataStore { return dc.SharedDataStore }

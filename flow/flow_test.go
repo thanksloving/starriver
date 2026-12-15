@@ -88,3 +88,11 @@ func TestRiverEngine_EndAfterRelease(t *testing.T) {
 	assert.NoError(t, engine.Run(NewDataContext(context.Background(), p, nil), p).Error)
 	assert.Equal(t, 2, calls)
 }
+
+func TestRiverEngine_InvalidSchedule(t *testing.T) {
+	engine := NewRiverEngine()
+	defer engine.Destroy()
+	err := engine.Schedule("invalid", starriver.PipelineConf{}, nil)
+	require.Error(t, err)
+	assert.Empty(t, engine.cronClient.Entries())
+}

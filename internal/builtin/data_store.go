@@ -117,3 +117,8 @@ func (sds *defaultSharedDataStore) Unmarshal(data []byte) error {
 	sds.dataStore = ds
 	return nil
 }
+
+// NewChildStore shares the codec but never shares task data.
+func (sds *defaultSharedDataStore) NewChildStore() starriver.SharedDataStore {
+	return NewSharedDataStore(WithCodec(sds.Codec))
+}

@@ -27,11 +27,11 @@ type (
 		TransitiveReduction()
 		Validate() error
 		Cycles() [][]Vertex
-		Walk(dataContext starriver.DataContext, cb WalkFunc) starriver.Responses
+		Walk(starriver.DataContext, *Execution, WalkFunc) map[string]error
 	}
 
 	// WalkFunc is the callback used for walking the graph
-	WalkFunc func(starriver.DataContext, Vertex) starriver.Response
+	WalkFunc func(starriver.DataContext, Vertex) Result
 
 	// DepthWalkFunc is a walk function that also receives the current depth of the
 	// walk as an argument
@@ -232,23 +232,23 @@ func (g *acyclicGraph) topoOrder(order walkType) []Vertex {
 	sorted := make([]Vertex, 0, len(g.vertices))
 
 	// tmp track the current working node to check for cycles
-	tmp := map[Vertex]bool{}
+	tmp := map[string]bool{}
 
 	// perm tracks completed nodes to end the recursion
-	perm := map[Vertex]bool{}
+	perm := map[string]bool{}
 
 	var visit func(v Vertex)
 
 	visit = func(v Vertex) {
-		if perm[v] {
+		if perm[v.ID()] {
 			return
 		}
 
-		if tmp[v] {
+		if tmp[v.ID()] {
 			panic("cycle found in dag")
 		}
 
-		tmp[v] = true
+		tmp[v.ID()] = true
 		var next Set
 		switch {
 		case order&downOrder != 0:
@@ -263,8 +263,8 @@ func (g *acyclicGraph) topoOrder(order walkType) []Vertex {
 			visit(u)
 		}
 
-		tmp[v] = false
-		perm[v] = true
+		tmp[v.ID()] = false
+		perm[v.ID()] = true
 		sorted = append(sorted, v)
 	}
 
@@ -311,7 +311,7 @@ func (g *acyclicGraph) ReverseBreadthFirstWalk(start Set, f DepthWalkFunc) error
 // Setting test to true will walk sets of vertices in sorted order for
 // deterministic testing.
 func (g *acyclicGraph) walk(order walkType, test bool, start Set, f DepthWalkFunc) error {
-	seen := make(map[Vertex]struct{})
+	seen := make(map[string]struct{})
 	frontier := make([]vertexAtDepth, 0, len(start))
 	for _, v := range start {
 		frontier = append(frontier, vertexAtDepth{
@@ -343,10 +343,10 @@ func (g *acyclicGraph) walk(order walkType, test bool, start Set, f DepthWalkFun
 		}
 
 		// Check if we've seen this already and return...
-		if _, ok := seen[current.Vertex]; ok {
+		if _, ok := seen[current.Vertex.ID()]; ok {
 			continue
 		}
-		seen[current.Vertex] = struct{}{}
+		seen[current.Vertex.ID()] = struct{}{}
 
 		// Visit the current node
 		if err := f(current.Vertex, current.Depth); err != nil {

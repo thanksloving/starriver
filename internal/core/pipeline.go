@@ -2,9 +2,7 @@ package core
 
 import (
 	"fmt"
-	"maps"
 	"sync"
-	"time"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
@@ -14,28 +12,21 @@ var (
 	_ starriver.Pipeline = (*pipeline)(nil)
 )
 
-type (
-	pipeline struct {
-		Name           string
-		env            map[string]interface{}
-		status         starriver.PipelineStatus
-		walker         GraphWalker
-		TaskConfigures map[string]starriver.TaskConfigure
-		lock           sync.RWMutex
-		running        bool
-		TaskStatuses   map[string]starriver.TaskStatus
-		ResultKeys     []string
-		Timeout        *time.Duration
-		Graph          dag.DAG
-	}
-)
+type pipeline struct {
+	*plan
+	status    starriver.PipelineStatus
+	walker    GraphWalker
+	lock      sync.RWMutex
+	started   bool
+	execution *dag.Execution
+}
 
 func (p *pipeline) GetName() string {
-	return p.Name
+	return p.definition.Name
 }
 
 func (p *pipeline) GetTaskConfigure(taskId string) starriver.TaskConfigure {
-	if config, ok := p.TaskConfigures[taskId]; ok {
+	if config, ok := p.configs[taskId]; ok {
 		return config
 	}
 	return starriver.TaskConfigure{}
@@ -48,39 +39,51 @@ func (p *pipeline) GetStatus() starriver.PipelineStatus {
 }
 
 func (p *pipeline) Env(key string) (interface{}, bool) {
-	if p.env == nil {
+	if p.definition.Env == nil {
 		return nil, false
 	}
-	val, ok := p.env[key]
+	val, ok := p.definition.Env[key]
 	return val, ok
 }
 
 func (p *pipeline) GetTaskStatus(taskID string) starriver.TaskStatus {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
-	return p.TaskStatuses[taskID]
+	return p.execution.Task(taskID).Status
 }
 
 func (p *pipeline) SetTaskStatus(taskID string, state starriver.TaskStatus) bool {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	switch p.TaskStatuses[taskID] {
-	case starriver.TaskStatusSuccess, starriver.TaskStatusSkipped, starriver.TaskStatusFailure:
+	if p.started {
 		return false
-	case starriver.TaskStatusBlocked, starriver.TaskStatusInit:
-		p.TaskStatuses[taskID] = state
+	}
+	current := p.execution.Task(taskID)
+	if current.Status != starriver.TaskStatusInit && current.Status != starriver.TaskStatusBlocked {
+		return false
+	}
+	record := dag.TaskState{Status: state}
+	cfg := p.configs[taskID]
+	switch state {
+	case starriver.TaskStatusSuccess:
+		record.Pass = true
+	case starriver.TaskStatusSkipped:
+		record.Pass = cfg.SkipExecution
+	case starriver.TaskStatusFailure:
+		record.Pass = cfg.AlwaysPass
+		record.Level = starriver.FailureLevelError
+	case starriver.TaskStatusInit, starriver.TaskStatusBlocked:
 	default:
 		return false
 	}
+	p.execution.Set(taskID, record)
 	return true
 }
 
 func (p *pipeline) assembleResult(dataContext starriver.DataContext) map[string]interface{} {
-	if len(p.ResultKeys) == 0 {
+	if len(p.definition.Result) == 0 {
 		return nil
 	}
 	data := make(map[string]interface{})
-	leaves, _ := p.Graph.Leaves()
+	leaves, _ := p.graph.Leaves()
 	getResultFunc := func(key string) (interface{}, bool) {
 		// 获得叶子节点的结果，优先看看是不是在叶子节点里
 		for _, leaf := range leaves {
@@ -93,39 +96,54 @@ func (p *pipeline) assembleResult(dataContext starriver.DataContext) map[string]
 		}
 		return nil, false
 	}
-	for _, key := range p.ResultKeys {
+	for _, key := range p.definition.Result {
 		if val, ok := getResultFunc(key); ok {
 			data[key] = val
 		} else {
-			dataContext.Errorf("[pipeline]%q result key %q not exist", p.Name, key)
+			dataContext.Errorf("[pipeline]%q result key %q not exist", p.definition.Name, key)
 		}
 	}
 	return data
 }
 
-func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
-	p.lock.Lock()
-	if p.running || p.status != starriver.PipelineStatusInit && p.status != starriver.PipelineStatusBlocked {
-		p.lock.Unlock()
-		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: fmt.Errorf("pipeline %q already started", p.Name)}
+// CheckContext rejects mismatches before dispatch or lifecycle callbacks.
+func CheckContext(dc starriver.DataContext, target starriver.Pipeline) error {
+	if dc == nil || target == nil {
+		return fmt.Errorf("pipeline and data context are required")
 	}
-	p.running = true
+	if p, ok := target.(*pipeline); ok && dc.Pipeline() != p {
+		return fmt.Errorf("data context does not belong to pipeline %q", p.definition.Name)
+	}
+	return nil
+}
+
+func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
+	if err := CheckContext(dc, p); err != nil {
+		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: err}
+	}
+	p.lock.Lock()
+	if p.started {
+		p.lock.Unlock()
+		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: fmt.Errorf("pipeline %q already started", p.definition.Name)}
+	}
+	p.started = true
 	p.lock.Unlock()
 	defer dc.Release()
 	defer func() {
 		p.lock.Lock()
 		defer p.lock.Unlock()
 		p.status = result.Status
-		p.running = false
 	}()
-	if p.Timeout != nil {
-		cancel := dc.WithTimeout(*p.Timeout)
+	if p.definition.Timeout != nil {
+		cancel := dc.WithTimeout(*p.definition.Timeout)
 		defer cancel()
 	}
-	result.Error = p.walker.Walk(p.Graph, dc)
-	p.lock.RLock()
-	result.State = maps.Clone(p.TaskStatuses)
-	p.lock.RUnlock()
+	result.Error = p.walker.Walk(p.graph, dc, p.execution)
+	tasks := p.execution.Snapshot()
+	result.State = make(map[string]starriver.TaskStatus, len(tasks))
+	for id, task := range tasks {
+		result.State[id] = task.Status
+	}
 	if result.Error != nil {
 		result.Status = starriver.PipelineStatusFailure
 		return
@@ -133,10 +151,10 @@ func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
 	for _, state := range result.State {
 		if state == starriver.TaskStatusBlocked {
 			result.Status = starriver.PipelineStatusBlocked
-			snapshot, err := dc.Marshal()
+			snapshot, err := p.checkpoint(dc, tasks)
 			if err != nil {
 				result.Status = starriver.PipelineStatusFailure
-				result.Error = fmt.Errorf("snapshot pipeline %q: %w", p.Name, err)
+				result.Error = fmt.Errorf("%w for pipeline %q: %w", ErrCheckpoint, p.definition.Name, err)
 			} else {
 				result.Snapshot = snapshot
 			}

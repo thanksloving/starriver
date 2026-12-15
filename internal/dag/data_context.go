@@ -13,6 +13,7 @@ type nodeDataContext struct {
 	Properties     map[string]interface{}
 	mu             sync.RWMutex
 	ctx            context.Context
+	cancel         context.CancelFunc
 	starriver.DataContext
 }
 
@@ -25,6 +26,7 @@ func newNodeDataContext(dataContext starriver.DataContext, timeout *time.Duratio
 	}
 	return &nodeDataContext{
 		ctx:         ctx,
+		cancel:      cancel,
 		DataContext: dataContext,
 		Properties:  make(map[string]interface{}),
 	}, cancel
@@ -51,6 +53,9 @@ func (ndc *nodeDataContext) Get(key string) (interface{}, bool) {
 		if val, ok := ndc.GetDependNodeValue(dependTaskID, key); ok {
 			return val, ok
 		}
+	}
+	if store := ndc.store(); store != nil {
+		return store.Get(ndc, key)
 	}
 	return ndc.DataContext.Get(key)
 }
@@ -89,21 +94,59 @@ func (ndc *nodeDataContext) WithTimeout(d time.Duration) context.CancelFunc {
 	defer ndc.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ndc.ctx, d)
 	ndc.ctx = ctx
+	// Wake the scheduler even if Execute ignores a deadline installed after dispatch.
+	if ndc.cancel != nil {
+		context.AfterFunc(ctx, func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				ndc.cancel()
+			}
+		})
+	}
 	return cancel
 }
 
 // A worker may return after its deadline. Discard late writes even if the
 // parent pipeline is still processing another branch.
 func (ndc *nodeDataContext) Set(key string, value any) bool {
-	return ndc.Err() == nil && ndc.DataContext.Set(key, value)
+	if ndc.Err() != nil {
+		return false
+	}
+	if store := ndc.store(); store != nil {
+		return store.Set(ndc, key, value)
+	}
+	return ndc.DataContext.Set(key, value)
 }
 func (ndc *nodeDataContext) Del(key string) {
 	if ndc.Err() == nil {
+		if store := ndc.store(); store != nil {
+			store.Del(ndc, key)
+			return
+		}
 		ndc.DataContext.Del(key)
 	}
 }
 func (ndc *nodeDataContext) SetCurrentNodeData(id string, data map[string]any) {
 	if ndc.Err() == nil {
+		if store := ndc.store(); store != nil {
+			store.SetCurrentNodeData(ndc, id, data)
+			return
+		}
 		ndc.DataContext.SetCurrentNodeData(id, data)
 	}
+}
+
+func (ndc *nodeDataContext) store() starriver.SharedDataStore {
+	if dc, ok := ndc.DataContext.(interface {
+		Store() starriver.SharedDataStore
+	}); ok {
+		return dc.Store()
+	}
+	return nil
+}
+
+func (ndc *nodeDataContext) GetDependNodeValue(id, key string) (any, bool) {
+	if store := ndc.store(); store != nil {
+		return store.GetDependNodeValue(ndc, id, key)
+	}
+	return ndc.DataContext.GetDependNodeValue(id, key)
 }

@@ -81,7 +81,7 @@ depends:
 | `abort_if_error: true` | 遇到未被 `always_pass` 放行的错误时取消本次流程 |
 | `blocked` | 仍需等待的后继保持 `init`。保存快照后才能恢复 |
 
-`concurrency` 为每个流程的并发上限，默认 10。任务超时从派发时开始，任务配置优先于注册时的默认超时，仍受父流程期限约束。YAML 可写 `timeout: 2s`，JSON 支持时长字符串和整数纳秒。组件应监听 `dc.Done()`，并把上下文传给外部请求。Go 无法强制终止忽略取消信号的业务代码。
+`concurrency` 默认值为 10。实际运行的任务同时受本流程和各级父流程的上限约束，组件超时后会占用额度直到退出。组件应监听 `dc.Done()`，并把任务上下文传给外部调用。可设置流程超时来限制等待空闲额度的时间。任务超时从派发时开始，优先使用任务配置，其次使用注册时的默认值。YAML 支持 `timeout: 2s`，JSON 还支持整数纳秒。
 
 ## 快速运行
 
@@ -110,7 +110,7 @@ result := engine.Run(dc, p)
 if result.Error != nil { panic(result.Error) }
 ```
 
-每次独立执行都用同一份配置新建 Pipeline 和 DataContext。引擎可复用。流程实例携带任务状态，重复运行已结束的实例会返回错误。`engine.CronRun(spec, *conf, data)` 使用含秒的六字段表达式，每次触发独立构建流程。
+每次独立执行都用同一份配置新建 Pipeline 和 DataContext。引擎可复用。`engine.Schedule(spec, *conf, data)` 使用含秒的六字段 cron 表达式，注册失败时返回错误，每次触发都会新建流程。`CronRun` 会把注册错误写入日志。使用 `engine.Destroy()` 停止调度。
 
 ## 循环与子流程
 
@@ -138,14 +138,14 @@ pipeline:
                     - {name: OutputKey, type: literal, literal: line}
 ```
 
-- 两个组件都接受 `PipelineConf` 和可选的 `InputData`。前者可用内联配置或 Go 配置对象，后者把显式选择的数据放到子工作台。子流程继承取消信号，拥有自己的超时和并发限制。`SubPipeline` 将子流程声明的 `result` 放入 `Result`。
+- 两者都接受 `PipelineConf` 和可选的 `InputData`。即使输入列表为空，静态子图也会在构建时校验。每次迭代复用执行计划，单独创建执行器和工作台。子流程最多嵌套 32 层。`SubPipeline` 将子流程声明的输出放入 `Result`。
 - `Loop` 接受数组或切片 `Items`，按输入顺序串行运行，输出 `Results`。键名默认为 `loop_item` 和从零开始的 `loop_index`，可用 `ItemKey`、`IndexKey` 修改。`MaxLoop` 为 0 时遍历全部，正数限制次数。
-- `BreakOnError` 默认开启。设为 `false` 时，失败项在结果中占一个 `nil` 位置。配置构建错误仍会终止循环。子流程阻塞时，父流程保存当前子流程和已完成的结果，恢复后从当前项继续。恢复时应保持流程定义和输入列表顺序不变。
-- 任意回边和无限循环会破坏依赖就绪判断及恢复语义。当前采用有限遍历，每次迭代独立构建子流程。
+- `BreakOnError` 默认开启。关闭后，业务失败项在结果中占一个 `nil` 位置。配置构建或检查点保存、恢复失败仍会终止循环。子流程阻塞时，父流程保存当前子流程和已完成的结果。保持流程定义和输入列表顺序不变，恢复后从当前项继续。
+- 子流程继承父级取消信号、日志和内置存储的编解码器。在工作台上使用 `flow.SetChildEventHandler(handler)` 可接收子流程事件。
 
 ## 阻塞与恢复
 
-组件可返回 `helper.NewBlockedResponse()`，也可以用 `helper.NewBlockedDataResponse(data)` 存放本节点的恢复数据。保存 `result.State` 和 `result.Snapshot`，恢复时使用同一份配置。已完成任务不会重跑。可通过 `initialData` 覆盖父流程工作台中的数据。
+组件可返回 `helper.NewBlockedResponse()`，也可通过 `helper.NewBlockedDataResponse(data)` 保存节点数据。请成对保存 `result.State` 和 `result.Snapshot`。`Rebuild` 会核对任务状态与流程定义，保留已完成任务的放行决定，允许通过 `initialData` 覆盖共享数据。旧快照若无法区分跳过原因或还原失败处理结果，会返回可用 `errors.Is(err, flow.ErrCheckpoint)` 判断的错误。
 
 ```go
 if result.Status == starriver.PipelineStatusBlocked {
@@ -158,7 +158,7 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
-默认快照使用 JSON，动态数字恢复为 `float64`，大整数可能失去精度。父流程可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 并通过 `flow.SetSharedDataStore(store)` 注入。嵌套子流程的检查点使用 JSON，数据需要能被 JSON 序列化。快照序列化失败时返回 `failure` 和具体错误。
+JSON 配置和默认快照中的动态数字会解码为 `json.Number`。可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 创建存储，通过 `flow.SetSharedDataStore(store)` 注入。自定义存储可实现 `NewChildStore() starriver.SharedDataStore` 为子流程创建独立存储。
 
 ## 自定义组件
 
@@ -192,7 +192,7 @@ func init() {
 }
 ```
 
-`config.params` 中的 `name` 对应导出的 Go 字段名。`literal` 提供固定值，`variable` 从工作台取值，`complex` 递归构造数组，`mapping` 递归构造映射。变量缺失时保留默认值，配置 `required: true` 可令缺失参数报错。组件可调用 `dc.Set(key, value)` 共享数据，或通过返回值只向直接后继输出。
+流程构建时会固定本次执行使用的组件注册信息。`config.params` 中的 `name` 对应导出的 Go 字段名。`literal` 提供固定值，`variable` 从工作台取值，`complex` 递归构造数组，`mapping` 递归构造映射。构建时会检查注册声明的必填项、重名参数和字面量类型。执行时找不到必填变量会返回错误，可选变量保留默认值。组件可通过 `dc.Set(key, value)` 共享数据，或通过返回值只向直接后继输出。
 
 注册时可指定 `registry.Namespace("demo")`，任务需配置对应的 `namespace`。内置组件可参考 [template.go](repository/template.go) 和 [init.go](repository/init.go)。可选回调包括 `Before(dc)`、`After(dc, resp)`、`OnSuccess(dc, data)`、`OnFailure(dc, err)`，签名见 [types.go](types.go)。
 

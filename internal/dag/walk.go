@@ -2,6 +2,7 @@ package dag
 
 import (
 	"context"
+	"errors"
 	"sort"
 
 	"github.com/thanksloving/starriver"
@@ -11,7 +12,7 @@ import (
 // a fully prepared node context and send back one result.
 type taskResult struct {
 	id       string
-	response starriver.Response
+	response Result
 }
 
 type outcome uint8
@@ -23,7 +24,7 @@ const (
 	pending // a blocked ancestor must be resumed before this branch can run
 )
 
-func (g *acyclicGraph) Walk(dc starriver.DataContext, callback WalkFunc) starriver.Responses {
+func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback WalkFunc) map[string]error {
 	incoming := make(map[string][]Edge)
 	outgoing := make(map[string][]Vertex)
 	remaining := make(map[string]int)
@@ -47,7 +48,7 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, callback WalkFunc) starriv
 		limit = len(g.vertices)
 	}
 	completed := make(chan taskResult, limit)
-	responses := make(starriver.Responses)
+	deferred := make(map[string]bool)
 	states := make(map[string]outcome)
 	handled := make(map[string]bool)
 	finish := func(id string, state outcome) {
@@ -65,7 +66,7 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, callback WalkFunc) starriv
 			v := ready[0]
 			ready = ready[1:]
 			id := v.ID()
-			node, cancel, state := prepareNode(dc, v, incoming[id], states, handled)
+			node, cancel, state := prepareNode(dc, v, incoming[id], states, run, handled, deferred)
 			if node == nil {
 				finish(id, state)
 				continue
@@ -82,73 +83,86 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, callback WalkFunc) starriv
 		result := <-completed
 		active--
 		id, resp := result.id, result.response
-		status := resp.GetStatus()
-		wasBlocked := dc.Pipeline().GetTaskStatus(id) == starriver.TaskStatusBlocked
-		dc.Pipeline().SetTaskStatus(id, status)
-		if data := resp.GetData(); len(data) > 0 || wasBlocked {
-			dc.SetCurrentNodeData(id, data)
+		wasBlocked := run.Task(id).Status == starriver.TaskStatusBlocked
+		run.Set(id, resp.TaskState)
+		if len(resp.Data) > 0 || wasBlocked {
+			dc.SetCurrentNodeData(id, resp.Data)
 		}
-		responses[id] = resp
 		switch {
-		case status == starriver.TaskStatusBlocked:
+		case resp.Status == starriver.TaskStatusBlocked:
 			finish(id, pending)
-		case resp.IsPass():
+		case resp.Pass:
 			finish(id, passed)
 		default:
-			if resp.GetFailureLevel() == starriver.FailureLevelFatal {
+			if resp.Level == starriver.FailureLevelFatal {
 				dc.Stop()
 			}
 			finish(id, failed)
 		}
 	}
-	for id := range handled {
-		if resp := responses[id]; resp != nil && !resp.IsPass() && resp.GetFailureLevel() != starriver.FailureLevelFatal {
-			delete(responses, id)
+	// Waiting on an alternative is temporary. Keep its error until the
+	// alternative actually succeeds, even across multiple checkpoints.
+	failures := make(map[string]error)
+	for id, task := range run.Snapshot() {
+		if task.Pass || task.Level <= starriver.FailureLevelWarning {
+			continue
 		}
+		if task.Level != starriver.FailureLevelFatal {
+			if handled[id] {
+				task.Handled = true
+				run.Set(id, task)
+			}
+			if task.Handled || deferred[id] {
+				continue
+			}
+		}
+		if task.Err == nil {
+			task.Err = errors.New("failed without an error")
+		}
+		failures[id] = task.Err
 	}
-	return responses
+	return failures
 }
 
 // A nil node means the scheduler can propagate the outcome immediately.
-func prepareNode(dc starriver.DataContext, v Vertex, edges []Edge, states map[string]outcome, handled map[string]bool) (*nodeDataContext, context.CancelFunc, outcome) {
+func prepareNode(dc starriver.DataContext, v Vertex, edges []Edge, states map[string]outcome, run *Execution, handled, deferred map[string]bool) (*nodeDataContext, context.CancelFunc, outcome) {
 	id := v.ID()
 	tc := dc.Pipeline().GetTaskConfigure(id)
-	saved := dc.Pipeline().GetTaskStatus(id)
-	// Do not re-evaluate historical conditions after the shared data changes.
-	switch saved {
-	case starriver.TaskStatusSuccess:
-		if _, builtin := v.(Node); builtin {
-			for _, edge := range edges {
-				handled[edge.Source().ID()] = true
+	saved := run.Task(id)
+	switch saved.Status {
+	case starriver.TaskStatusSuccess, starriver.TaskStatusSkipped, starriver.TaskStatusFailure:
+		if saved.Pass {
+			// An @any can already have succeeded while another branch was blocked.
+			if n, ok := v.(Node); ok && n.GetType() == NodeTypeAny {
+				for _, edge := range edges {
+					source := edge.Source().ID()
+					if states[source] == failed && matches(dc, edge) {
+						handled[source] = true
+					}
+				}
 			}
-		}
-		return nil, nil, passed
-	case starriver.TaskStatusFailure:
-		if tc.AlwaysPass {
 			return nil, nil, passed
 		}
-		return nil, nil, failed
-	case starriver.TaskStatusSkipped:
-		if tc.SkipExecution {
-			return nil, nil, passed
+		if saved.Status == starriver.TaskStatusFailure {
+			return nil, nil, failed
 		}
 		return nil, nil, skipped
 	}
 	node, cancel := newNodeDataContext(dc, tc.Timeout)
-	state := dependencies(node, v, edges, states, handled, saved == starriver.TaskStatusBlocked)
+	state := dependencies(node, v, edges, states, handled, deferred, saved.Status == starriver.TaskStatusBlocked)
 	if state == passed && !tc.SkipExecution {
 		return node, cancel, state
 	}
 	cancel()
 	if state != pending {
-		dc.Pipeline().SetTaskStatus(id, starriver.TaskStatusSkipped)
+		run.Set(id, TaskState{Status: starriver.TaskStatusSkipped, Pass: state == passed})
 	}
 	return nil, nil, state
 }
 
 // Test each condition against its own edge, before merging inputs. A skipped
 // branch is neither a success nor a failure. Explicit skip_execution passes.
-func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string]outcome, handled map[string]bool, resuming bool) outcome {
+func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string]outcome, handled, deferred map[string]bool, resuming bool) outcome {
 	var kind NodeType
 	if n, ok := v.(Node); ok {
 		kind = n.GetType()
@@ -163,11 +177,8 @@ func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string
 			waiting = true
 			continue
 		}
-		if condition, ok := edge.(IsConditionalEdge); ok && !resuming {
-			source := &nodeDataContext{ctx: dc.ctx, DataContext: dc.DataContext, PrevTaskIDList: []string{id}, Properties: edge.Properties()}
-			if !condition.Match(source) {
-				continue
-			}
+		if !resuming && !matches(dc, edge) {
+			continue
 		}
 		if state == failed {
 			failures = append(failures, id)
@@ -190,7 +201,11 @@ func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string
 	}
 	if (eligible || waiting) && (kind == NodeTypeNot || kind == NodeTypeAny) {
 		for _, id := range failures {
-			handled[id] = true
+			if eligible {
+				handled[id] = true
+			} else {
+				deferred[id] = true
+			}
 		}
 	}
 	if eligible {
@@ -200,4 +215,17 @@ func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string
 		return pending
 	}
 	return skipped
+}
+
+func matches(dc starriver.DataContext, edge Edge) bool {
+	condition, ok := edge.(IsConditionalEdge)
+	if !ok {
+		return true
+	}
+	base := dc
+	if node, ok := dc.(*nodeDataContext); ok {
+		base = node.DataContext
+	}
+	source := &nodeDataContext{ctx: dc.Context(), DataContext: base, PrevTaskIDList: []string{edge.Source().ID()}, Properties: edge.Properties()}
+	return condition.Match(source)
 }

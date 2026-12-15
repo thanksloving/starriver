@@ -1,10 +1,12 @@
 package dag
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
 	"reflect"
+	"strconv"
 
 	"github.com/spf13/cast"
 
@@ -140,6 +142,18 @@ func conditionEqual(a, b any) bool {
 // Compare YAML ints, JSON floats and typed task outputs without rounding
 // large integers to float64. Strings and booleans stay distinct for equality.
 func number(value any) *big.Float {
+	if n, ok := value.(json.Number); ok {
+		if i, err := n.Int64(); err == nil {
+			return new(big.Float).SetInt64(i)
+		}
+		if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+			return new(big.Float).SetUint64(u)
+		}
+		if f, err := n.Float64(); err == nil {
+			return big.NewFloat(f)
+		}
+		return nil
+	}
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:

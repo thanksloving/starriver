@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +17,19 @@ type (
 	nodeFunc func(string) starriver.Node
 
 	registry struct {
-		lock              sync.RWMutex
-		builtinNodes      map[string]nodeFunc
-		defaultComponents map[string]*starriver.Component
-		customComponents  map[string]map[string]*starriver.Component
+		lock         sync.RWMutex
+		builtinNodes map[string]nodeFunc
+		catalog      Catalog
+	}
+
+	componentKey struct {
+		name, namespace string
+		scoped          bool
+	}
+
+	// Catalog is an immutable view of the factories available to one build.
+	Catalog struct {
+		components map[componentKey]*starriver.Component
 	}
 
 	RegisterOption func(*starriver.Component)
@@ -54,9 +65,8 @@ func Output(output map[string]starriver.OutputValue) RegisterOption {
 
 func init() {
 	instance = &registry{
-		builtinNodes:      make(map[string]nodeFunc),
-		defaultComponents: make(map[string]*starriver.Component),
-		customComponents:  make(map[string]map[string]*starriver.Component),
+		builtinNodes: make(map[string]nodeFunc),
+		catalog:      Catalog{components: make(map[componentKey]*starriver.Component)},
 	}
 	for _, nt := range []dag.NodeType{dag.NodeTypeNot, dag.NodeTypeAny} {
 		instance.builtinNodes[string(nt)] = func(nt dag.NodeType) nodeFunc {
@@ -76,46 +86,64 @@ func Register(name, desc string, fn ExecutableFunc, options ...RegisterOption) {
 	for _, option := range options {
 		option(component)
 	}
+	component = cloneComponent(component)
 	instance.lock.Lock()
 	defer instance.lock.Unlock()
-	if component.Namespace == nil {
-		instance.defaultComponents[component.Name] = component
-		return
+	next := maps.Clone(instance.catalog.components)
+	next[key(component.Name, component.Namespace)] = component
+	instance.catalog.components = next
+}
+
+func key(name string, namespace *string) componentKey {
+	if namespace == nil {
+		return componentKey{name: name}
 	}
-	if nodes, ok := instance.customComponents[*component.Namespace]; ok {
-		nodes[component.Name] = component
-	} else {
-		instance.customComponents[*component.Namespace] = map[string]*starriver.Component{
-			component.Name: component,
-		}
+	return componentKey{name: name, namespace: *namespace, scoped: true}
+}
+
+func cloneComponent(c *starriver.Component) *starriver.Component {
+	if c == nil {
+		return nil
 	}
+	copy := *c
+	if c.Timeout != nil {
+		d := *c.Timeout
+		copy.Timeout = &d
+	}
+	if c.Namespace != nil {
+		ns := *c.Namespace
+		copy.Namespace = &ns
+	}
+	copy.Output = maps.Clone(c.Output)
+	copy.Input = slices.Clone(c.Input)
+	for i := range copy.Input {
+		copy.Input[i].Options = slices.Clone(c.Input[i].Options)
+	}
+	return &copy
+}
+
+// Snapshot pins registration choices for the lifetime of a workflow, including its children.
+func Snapshot() Catalog {
+	instance.lock.RLock()
+	defer instance.lock.RUnlock()
+	return instance.catalog
+}
+
+func (c Catalog) GetComponent(name string, namespace *string) *starriver.Component {
+	return cloneComponent(c.components[key(name, namespace)])
 }
 
 func GetAllComponents() []*starriver.Component {
-	components := make([]*starriver.Component, 0)
-	instance.lock.RLock()
-	defer instance.lock.RUnlock()
-	for _, component := range instance.defaultComponents {
-		components = append(components, component)
-	}
-	for _, componentMap := range instance.customComponents {
-		for _, component := range componentMap {
-			components = append(components, component)
-		}
+	catalog := Snapshot()
+	components := make([]*starriver.Component, 0, len(catalog.components))
+	for _, component := range catalog.components {
+		components = append(components, cloneComponent(component))
 	}
 	return components
 }
 
 func GetComponent(name string, namespace *string) *starriver.Component {
-	instance.lock.RLock()
-	defer instance.lock.RUnlock()
-	if namespace == nil {
-		return instance.defaultComponents[name]
-	}
-	if components := instance.customComponents[*namespace]; components != nil {
-		return components[name]
-	}
-	return nil
+	return Snapshot().GetComponent(name, namespace)
 }
 
 func NewBuiltinNode(id, name string) starriver.Node {

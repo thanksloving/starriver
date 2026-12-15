@@ -11,10 +11,12 @@ type Codec interface {
 
 type defaultCodec struct{}
 
+var exactJSON = jsoniter.Config{UseNumber: true, EscapeHTML: true}.Froze()
+
 func (c *defaultCodec) Marshal(v interface{}) ([]byte, error) {
 	return jsoniter.Marshal(v)
 }
 
 func (c *defaultCodec) Unmarshal(data []byte, v interface{}) error {
-	return jsoniter.Unmarshal(data, v)
+	return exactJSON.Unmarshal(data, v)
 }
