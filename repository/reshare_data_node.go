@@ -48,7 +48,7 @@ func (spd *ReShareDataNode) Execute(dc starriver.DataContext, params interface{}
 			continue
 		}
 		if _, exists := updates[newKey]; exists {
-			return helper.NewErrorResponse(fmt.Errorf("duplicate destination %q", newKey))
+			return helper.NewErrorResponse(starriver.Permanent(fmt.Errorf("duplicate destination %q", newKey)))
 		}
 		updates[newKey] = value
 	}

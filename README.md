@@ -62,7 +62,7 @@ func main() {
 
 For JSON, use `flow.LoadPipelineByJsonStrict`. Both strict loaders reject unknown configuration fields, including those in literal `Loop` and `SubPipeline` definitions. User data in `env`, `properties` and ordinary literals can have arbitrary keys. The strict loaders also reject duplicate JSON keys and multiple YAML documents.
 
-The original `LoadPipelineByYaml` and `LoadPipelineByJson` loaders still accept extra workflow metadata. All loaders reject unknown fields on dependencies and conditions, so a typo such as `conditions` cannot silently remove a gate.
+The original `LoadPipelineByYaml` and `LoadPipelineByJson` loaders still accept extra workflow metadata. All loaders reject unknown fields in dependencies, conditions and retry policies. This prevents a typo from bypassing a condition or broadening which errors trigger retries.
 
 Create a new pipeline and data context for each independent run. A `RiverEngine` can be reused. A completed pipeline instance cannot be run again.
 
@@ -121,6 +121,28 @@ If multiple upstream tasks provide the same key, the first task ID in lexical or
 | `timeout` | Sets a pipeline or task deadline. Task timeout overrides the component default and remains bounded by the parent context. |
 
 `concurrency` defaults to 10. Running tasks count against both their own and their ancestors’ limits. A timed-out component holds its slot until it returns. Observe `dc.Done()` and pass the task context to external calls. Set a pipeline timeout to bound waits for busy slots.
+
+## Task retries
+
+Tasks run once by default. Set `config.retry` on an idempotent task to retry failures. This example allows four attempts in total, with waits of 200 ms, 400 ms and 500 ms.
+
+```yaml
+config:
+  timeout: 6s
+  retry:
+    max_retries: 3
+    initial_delay: 200ms
+    max_delay: 500ms
+    attempt_timeout: 1s
+    only_transient: true
+```
+
+- `max_retries` counts additional attempts. Set it to zero to disable retries. The delay doubles from `initial_delay` (default zero) up to `max_delay` (zero means uncapped). Backoff releases execution capacity.
+- `timeout` covers all attempts and waits in a run. `attempt_timeout` bounds one attempt, including the wait for capacity. A timed-out worker must exit before the executor can run again. If a component sets a shorter deadline with `dc.WithTimeout`, configure an outer deadline so the wait for that worker is bounded and the engine can retry.
+- By default, an enabled policy retries ordinary component errors. `only_transient: true` limits retries to timeouts and errors marked with `starriver.Transient(err)` or `Retryable() bool` returning true. Use `starriver.Permanent(err)` to stop retries. Cancellation, fatal failures, invalid parameter bindings, panics and checkpoint errors never trigger a retry.
+- `Loop` and `SubPipeline` pass the policy to their child tasks. An explicit child policy replaces the inherited one. A blocked task resumes at the same attempt number with its remaining retries. Changing the policy invalidates the existing checkpoint.
+
+Use `starriver.Attempt(dc)` inside a component to read the one-based attempt number. Hooks run per attempt. Branches, `always_pass` and `abort_if_error` use the final outcome. Shared writes and external side effects are not rolled back. Use a stable idempotency key for operations such as payments.
 
 ## Loops and nested workflows
 

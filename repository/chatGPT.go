@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/sashabaranov/go-openai"
 
@@ -55,7 +56,7 @@ func registerChatGPT() {
 func (c *chatGPT) Execute(dataContext starriver.DataContext, param interface{}) starriver.Response {
 	cp := param.(*chatGPTParam)
 	if cp.Token == "" || cp.Question == "" {
-		return helper.NewErrorResponse(errors.New("ChatGPT requires Token and Question"))
+		return helper.NewErrorResponse(starriver.Permanent(errors.New("ChatGPT requires Token and Question")))
 	}
 	config := openai.DefaultConfig(cp.Token)
 	if cp.ApiUrl != "" {
@@ -73,7 +74,7 @@ func (c *chatGPT) Execute(dataContext starriver.DataContext, param interface{}) 
 	}
 	resp, err := client.CreateChatCompletion(dataContext, req)
 	if err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(classifyChatError(err))
 	}
 	if len(resp.Choices) == 0 {
 		return helper.NewErrorResponse(errors.New("ChatGPT returned no choices"))
@@ -82,4 +83,27 @@ func (c *chatGPT) Execute(dataContext starriver.DataContext, param interface{}) 
 		"Answer": resp.Choices[0].Message.Content,
 	})
 
+}
+
+// Interpret both structured API failures and plain HTTP gateway responses.
+// The workflow still has to opt into retrying the request.
+func classifyChatError(err error) error {
+	var api *openai.APIError
+	var request *openai.RequestError
+	var status int
+	switch {
+	case errors.As(err, &api):
+		status = api.HTTPStatusCode
+	case errors.As(err, &request):
+		status = request.HTTPStatusCode
+	default:
+		return err
+	}
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return starriver.Transient(err)
+	default:
+		return starriver.Permanent(err)
+	}
 }

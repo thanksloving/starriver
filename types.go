@@ -52,7 +52,20 @@ type (
 
 	Node = GraphObject
 
+	// RetryPolicy applies to one task, or supplies defaults to the children of
+	// Loop and SubPipeline. MaxRetries counts attempts after the first one.
+	// A zero delay retries immediately. Zero MaxDelay and AttemptTimeout
+	// leave the delay and the duration of each attempt uncapped by this policy.
+	RetryPolicy struct {
+		MaxRetries     int           `json:"max_retries" yaml:"max_retries"`
+		InitialDelay   time.Duration `json:"initial_delay,omitempty" yaml:"initial_delay,omitempty"`
+		MaxDelay       time.Duration `json:"max_delay,omitempty" yaml:"max_delay,omitempty"`
+		AttemptTimeout time.Duration `json:"attempt_timeout,omitempty" yaml:"attempt_timeout,omitempty"`
+		OnlyTransient  bool          `json:"only_transient,omitempty" yaml:"only_transient,omitempty"`
+	}
+
 	TaskConfigure struct {
+		Retry         *RetryPolicy   `json:"retry,omitempty" yaml:"retry,omitempty"`
 		Timeout       *time.Duration `json:"timeout" yaml:"timeout"`
 		AlwaysPass    bool           `json:"always_pass" yaml:"always_pass"`       // the node's result will always pass even error
 		SkipExecution bool           `json:"skip_execution" yaml:"skip_execution"` // skip the executor

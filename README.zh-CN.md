@@ -112,9 +112,31 @@ if result.Error != nil { panic(result.Error) }
 
 推荐使用严格加载器检查未知配置字段，检查范围包括 `Loop` 和 `SubPipeline` 中以字面量给出的子流程。`env`、`properties` 和普通字面量中的业务键可以自定义。严格加载器还会拒绝重复的 JSON 键和包含多份文档的 YAML。
 
-原有的 `LoadPipelineByYaml` 和 `LoadPipelineByJson` 仍允许额外的流程元数据。所有加载器都会拒绝依赖项和条件中的未知字段，避免把 `condition` 写成 `conditions` 后意外放行。
+原有的 `LoadPipelineByYaml` 和 `LoadPipelineByJson` 仍允许额外的流程元数据。所有加载器都会拒绝依赖项、条件和重试策略中的未知字段，避免因拼写错误跳过条件判断或扩大重试范围。
 
 每次独立执行都用同一份配置新建 Pipeline 和 DataContext。引擎可复用。`engine.Schedule(spec, *conf, data)` 使用含秒的六字段 cron 表达式，注册失败时返回错误，每次触发都会新建流程。`CronRun` 会把注册错误写入日志。使用 `engine.Destroy()` 停止调度。
+
+## 任务重试
+
+任务默认只执行一次。对可安全重复执行的任务，在 `config.retry` 中开启重试。下面的配置最多执行四次，三次等待分别为 200、400 和 500 毫秒。
+
+```yaml
+config:
+  timeout: 6s
+  retry:
+    max_retries: 3
+    initial_delay: 200ms
+    max_delay: 500ms
+    attempt_timeout: 1s
+    only_transient: true
+```
+
+- `max_retries` 只计算首次执行之后的重试，设为 0 可关闭。等待时间从 `initial_delay` 开始逐次翻倍，默认立即重试。`max_delay` 限制单次等待时间，0 表示不设上限。退避期间不占用执行额度。
+- `timeout` 限制本次运行中任务的全部尝试与等待时间。`attempt_timeout` 限制单次尝试，包含等待执行额度的时间。上一轮执行退出后才会再次调用组件。若组件用 `dc.WithTimeout` 自行缩短期限，需设置外层超时，才能限制等待退出的时间并允许重试。
+- 开启重试后，普通组件错误默认可重试。设为 `only_transient: true` 时，只重试超时及通过 `starriver.Transient(err)` 或 `Retryable() bool` 返回 true 标记的错误。可用 `starriver.Permanent(err)` 禁止重试。取消、致命错误、参数绑定失败、panic 和检查点错误都不会触发重试。
+- `Loop` 和 `SubPipeline` 将策略传给内部任务。子任务可显式配置自己的策略来替换继承值。阻塞恢复会沿用原尝试编号和剩余次数。修改策略后不能再用原检查点恢复。
+
+组件内可用 `starriver.Attempt(dc)` 读取当前尝试编号，从 1 开始。每次尝试都会执行相应的组件钩子。分支判断、`always_pass` 和 `abort_if_error` 只看最终结果。引擎不会回滚共享数据写入或外部副作用，扣款等操作应使用稳定的幂等键。
 
 ## 循环与子流程
 

@@ -28,6 +28,9 @@ func (p *pipeline) GetName() string {
 
 func (p *pipeline) GetTaskConfigure(taskId string) starriver.TaskConfigure {
 	if config, ok := p.configs[taskId]; ok {
+		if child, ok := p.children[taskId]; ok {
+			config.Retry = child.source.retry
+		}
 		return util.CloneConfig(config)
 	}
 	return starriver.TaskConfigure{}
@@ -72,6 +75,9 @@ func (p *pipeline) SetTaskStatus(taskID string, state starriver.TaskStatus) bool
 		record.Pass = cfg.AlwaysPass
 		record.Level = starriver.FailureLevelError
 	case starriver.TaskStatusInit, starriver.TaskStatusBlocked:
+		// Reaffirming a pending status must not refill the retry budget or
+		// re-evaluate already decided conditions after a rebuild.
+		record.Retries, record.Matches = current.Retries, current.Matches
 	default:
 		return false
 	}

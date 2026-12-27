@@ -60,7 +60,7 @@ func (r *regexpComponent) Execute(_ starriver.DataContext, params interface{}) s
 	param := params.(*RegexpParam)
 	expr, err := regexp.Compile(param.Expr)
 	if err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	result := expr.FindAllString(param.Content, -1)
 	return helper.NewSuccessDataResponse(map[string]interface{}{

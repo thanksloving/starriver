@@ -47,14 +47,14 @@ func (j *JsonPath) Execute(dataContext starriver.DataContext, param interface{})
 	obj, err := oj.ParseString(p.JsonString)
 	if err != nil {
 		dataContext.Errorf("[%q]not a valid json, err=%v", j.ID(), err)
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	result := make(map[string]interface{})
 	for k, v := range p.Exprs {
 		x, e := jp.ParseString(cast.ToString(v))
 		if e != nil {
 			dataContext.Errorf("[%q]expr not valid, err=%v, expr=%q", j.ID(), e, v)
-			return helper.NewErrorResponse(e)
+			return helper.NewErrorResponse(starriver.Permanent(e))
 		}
 		result[k] = x.Get(obj)
 	}

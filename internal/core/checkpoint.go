@@ -9,7 +9,6 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
-	"github.com/thanksloving/starriver/registry"
 )
 
 // The empty node ID is reserved by the builder. Keeping metadata in node
@@ -57,7 +56,7 @@ func (p *pipeline) checkpoint(dc starriver.DataContext, tasks map[string]dag.Tas
 func Rebuild(ctx context.Context, conf starriver.PipelineConf, states map[string]starriver.TaskStatus,
 	store starriver.SharedDataStore, initial map[string]any,
 	opts ...ContextOption) (starriver.DataContext, starriver.Pipeline, error) {
-	p, err := build(conf, registry.Snapshot(), 0, nil)
+	p, err := newCompiler().build(conf, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -124,6 +123,9 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 		case starriver.TaskStatusBlocked, starriver.TaskStatusInit, starriver.TaskStatusSkipped, starriver.TaskStatusSuccess, starriver.TaskStatusFailure:
 		default:
 			return fmt.Errorf("invalid checkpoint status for task %q", id)
+		}
+		if task.Retries != 0 && (status != starriver.TaskStatusBlocked || cfg.Retry == nil || task.Retries < 0 || task.Retries > cfg.Retry.MaxRetries) {
+			return fmt.Errorf("invalid retry count for task %q", id)
 		}
 		if msg, ok := cp.Errors[id]; ok {
 			task.Err = errors.New(msg)

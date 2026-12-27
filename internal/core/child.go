@@ -6,7 +6,6 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/builtin"
-	"github.com/thanksloving/starriver/registry"
 )
 
 // Child execution inherits policy but never its parent's mutable store or
@@ -50,13 +49,19 @@ func RunChild(parent starriver.DataContext, req ChildRequest) (starriver.Result,
 	var child *pipeline
 	var err error
 	if p, ok := parent.Pipeline().(*pipeline); ok {
-		if compiled := p.children[req.TaskID]; compiled != nil {
+		nested, configured := p.children[req.TaskID]
+		if !configured {
+			// A component can also be invoked directly with a pipeline's
+			// context. Keep its pinned catalog and nesting limit.
+			nested.source = p.source.child(nil)
+		}
+		if compiled := nested.compiled; compiled != nil {
 			child, err = compiled.start(p.walker.budget, nil)
 		} else {
-			child, err = build(req.Definition, p.catalog, p.depth+1, p.walker.budget)
+			child, err = nested.source.build(req.Definition, p.walker.budget)
 		}
 	} else {
-		child, err = build(req.Definition, registry.Snapshot(), 1, nil)
+		child, err = newCompiler().child(nil).build(req.Definition, nil)
 	}
 	if err != nil {
 		return starriver.Result{}, fmt.Errorf("%w: build child %q: %w", ErrChildSetup, req.Definition.Name, err)

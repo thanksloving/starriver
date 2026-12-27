@@ -56,7 +56,7 @@ func TestGraphWalker_Callback_ContextDone(t *testing.T) {
 	defer dc.Release()
 	cancel()
 	exec := &mockExecutable{called: make(chan struct{})}
-	walker := &GraphWalker{Pipeline: p, executors: map[string]starriver.Executable{exec.ID(): exec}}
+	walker := &GraphWalker{executors: map[string]starriver.Executable{exec.ID(): exec}}
 	resp := walker.callback(dc, exec)
 	assert.False(t, resp.Pass)
 	assert.ErrorIs(t, resp.Err, context.Canceled)

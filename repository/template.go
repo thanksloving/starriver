@@ -66,10 +66,10 @@ func (tc *templateComponent) Execute(dataContext starriver.DataContext, param in
 	buf := new(bytes.Buffer)
 	tmpl, err := t.Parse(p.Template)
 	if err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	if err := tmpl.Execute(buf, struct{}{}); err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	content := buf.String()
 	if p.Shared {

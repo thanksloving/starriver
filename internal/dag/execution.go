@@ -14,6 +14,7 @@ type TaskState struct {
 	Pass    bool
 	Level   starriver.FailureLevel
 	Handled bool
+	Retries int             `json:",omitempty"`
 	Matches map[string]bool `json:",omitempty"`
 	Err     error           `json:"-"`
 }
@@ -53,6 +54,7 @@ func (e *Execution) Snapshot() map[string]TaskState {
 type Result struct {
 	TaskState
 	Infrastructure bool
+	Retryable      bool
 	Data           map[string]any
 }
 

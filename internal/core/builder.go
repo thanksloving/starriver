@@ -20,17 +20,37 @@ type ChildRunner interface {
 	ChildPipelineParameter() string
 }
 
+// A compiler pins the factory catalog and inherited settings for one graph.
+// Static and runtime child definitions must use the same compilation rules.
+type compiler struct {
+	catalog registry.Catalog
+	depth   int
+	retry   *starriver.RetryPolicy
+}
+
+func newCompiler() compiler { return compiler{catalog: registry.Snapshot()} }
+
+func (c compiler) child(retry *starriver.RetryPolicy) compiler {
+	return compiler{catalog: c.catalog, depth: c.depth + 1, retry: retry}
+}
+
 // A plan holds topology and validated bindings only. Each iteration gets
 // its own executors and execution state, even when it reuses a static plan.
 type plan struct {
 	definition starriver.PipelineConf
-	catalog    registry.Catalog
-	depth      int
+	source     compiler
 	limit      int
 	graph      schedule
 	configs    map[string]starriver.TaskConfigure
 	factories  map[string]registry.ExecutableFunc
-	children   map[string]*plan
+	children   map[string]childPlan
+}
+
+// A container supplies defaults to its children. Retrying the container
+// itself would repeat already completed tasks and loop iterations.
+type childPlan struct {
+	compiled *plan // nil for definitions supplied at runtime
+	source   compiler
 }
 
 type schedule interface {
@@ -43,16 +63,16 @@ type taskID string
 func (id taskID) ID() string { return string(id) }
 
 func BuildPipeline(pc starriver.PipelineConf) (starriver.Pipeline, error) {
-	p, err := build(pc, registry.Snapshot(), 0, nil)
+	p, err := newCompiler().build(pc, nil)
 	if err != nil {
 		return nil, err
 	}
 	return p, nil
 }
 
-func build(pc starriver.PipelineConf, catalog registry.Catalog, depth int, parent *budget) (*pipeline, error) {
+func (c compiler) build(pc starriver.PipelineConf, parent *budget) (*pipeline, error) {
 	executors := make(map[string]starriver.Executable)
-	compiled, err := compile(util.CloneConfig(pc), catalog, depth, executors)
+	compiled, err := c.compile(util.CloneConfig(pc), executors)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +96,17 @@ func (p *plan) start(parent *budget, executors map[string]starriver.Executable) 
 		tasks[id] = dag.TaskState{Status: starriver.TaskStatusInit}
 	}
 	run := &pipeline{plan: p, status: starriver.PipelineStatusInit, execution: dag.NewExecution(tasks, p.configs)}
-	run.walker = GraphWalker{Pipeline: run, executors: executors, budget: &budget{parent: parent, slots: make(chan struct{}, p.limit)}}
+	run.walker = GraphWalker{configs: p.configs, executors: executors, budget: &budget{parent: parent, slots: make(chan struct{}, p.limit)}}
+	// A timeout can return before Execute exits. Serialize attempts of this
+	// executor even when the surrounding graph permits parallel work.
+	for id, cfg := range p.configs {
+		if r := cfg.Retry; r != nil && r.MaxRetries > 0 {
+			if run.walker.attemptSlots == nil {
+				run.walker.attemptSlots = make(map[string]*budget)
+			}
+			run.walker.attemptSlots[id] = &budget{parent: run.walker.budget, slots: make(chan struct{}, 1)}
+		}
+	}
 	return run, nil
 }
 
@@ -87,9 +117,9 @@ func recoverBuild(name string, err *error) {
 	}
 }
 
-func compile(pc starriver.PipelineConf, catalog registry.Catalog, depth int, executors map[string]starriver.Executable) (_ *plan, err error) {
+func (c compiler) compile(pc starriver.PipelineConf, executors map[string]starriver.Executable) (_ *plan, err error) {
 	defer recoverBuild(pc.Name, &err)
-	if depth > maxChildDepth {
+	if c.depth > maxChildDepth {
 		return nil, fmt.Errorf("subpipeline nesting exceeds %d levels (possible recursive definition)", maxChildDepth)
 	}
 	limit := 10
@@ -103,10 +133,10 @@ func compile(pc starriver.PipelineConf, catalog registry.Catalog, depth int, exe
 		return nil, fmt.Errorf("pipeline timeout must be positive")
 	}
 	p := &plan{
-		definition: pc, catalog: catalog, depth: depth, limit: limit,
+		definition: pc, source: c, limit: limit,
 		configs:   make(map[string]starriver.TaskConfigure),
 		factories: make(map[string]registry.ExecutableFunc),
-		children:  make(map[string]*plan),
+		children:  make(map[string]childPlan),
 	}
 	nodes := make(map[string]dag.Vertex)
 	graph := dag.Graph{}
@@ -153,8 +183,14 @@ func compile(pc starriver.PipelineConf, catalog registry.Catalog, depth int, exe
 }
 
 func (p *plan) buildNode(task *starriver.Task, executors map[string]starriver.Executable) (starriver.Node, error) {
+	if err := validateRetry(task.Config.Retry); err != nil {
+		return nil, err
+	}
 	var node starriver.Node
 	if strings.HasPrefix(task.Name, starriver.BuiltinNodePrefix) {
+		if task.Config.Retry != nil {
+			return nil, fmt.Errorf("%s does not accept retry", task.Name)
+		}
 		node = registry.NewBuiltinNode(task.ID, task.Name)
 		if len(task.Config.Params) != 0 {
 			return nil, fmt.Errorf("%s does not accept parameters", task.Name)
@@ -162,7 +198,7 @@ func (p *plan) buildNode(task *starriver.Task, executors map[string]starriver.Ex
 		if n, ok := node.(dag.Node); ok && n.GetType() == dag.NodeTypeNot && len(task.Depends) != 1 {
 			return nil, fmt.Errorf("@not requires exactly one dependency")
 		}
-	} else if component := p.catalog.GetComponent(task.Name, task.Namespace); component != nil && component.Executor != nil {
+	} else if component := p.source.catalog.GetComponent(task.Name, task.Namespace); component != nil && component.Executor != nil {
 		exec := component.Executor(task.ID)
 		if exec == nil || exec.ID() != task.ID {
 			return nil, fmt.Errorf("invalid executor for task %q", task.ID)
@@ -172,6 +208,13 @@ func (p *plan) buildNode(task *starriver.Task, executors map[string]starriver.Ex
 			executors[task.ID] = exec
 		}
 		node = taskID(task.ID)
+		if task.Config.Retry == nil {
+			task.Config.Retry = p.source.retry
+		}
+		if _, container := exec.(ChildRunner); container {
+			p.children[task.ID] = childPlan{source: p.source.child(task.Config.Retry)}
+			task.Config.Retry = nil
+		}
 		if err := p.validateParams(task, exec, component.Input); err != nil {
 			return nil, err
 		}

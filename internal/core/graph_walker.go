@@ -12,12 +12,14 @@ import (
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 type GraphWalker struct {
-	Pipeline  starriver.Pipeline
-	budget    *budget
-	executors map[string]starriver.Executable
+	configs      map[string]starriver.TaskConfigure
+	budget       *budget
+	executors    map[string]starriver.Executable
+	attemptSlots map[string]*budget
 }
 
 // Parent and child limits both apply to leaf work. A container must never
@@ -60,11 +62,21 @@ type componentError struct {
 func (e componentError) Error() string { return e.message }
 func (e componentError) Unwrap() error { return e.cause }
 
+// A component can shorten its deadline with WithTimeout. Only retry a
+// timeout when the caller, workflow, task or attempt bounds the wait for
+// that worker to exit. The scheduler checks the overall task deadline.
+func (walker *GraphWalker) attemptFailure(ctx context.Context, id string, err error) dag.Result {
+	result := dag.Failure(err)
+	_, bounded := ctx.Deadline()
+	result.Retryable = err == context.DeadlineExceeded && bounded && walker.configs[id].Retry.Allows(err)
+	return result
+}
+
 func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex) (result dag.Result) {
 	id := vertex.ID()
 	ctx := dc.Context()
 	if err := ctx.Err(); err != nil {
-		return dag.Failure(err)
+		return walker.attemptFailure(ctx, id, err)
 	}
 	executable, ok := walker.executors[id]
 	if !ok {
@@ -76,9 +88,11 @@ func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex)
 	slots := walker.budget
 	if _, ok := executable.(ChildRunner); ok {
 		slots = nil
+	} else if serial := walker.attemptSlots[id]; serial != nil {
+		slots = serial
 	}
 	if err := slots.acquire(ctx); err != nil {
-		return dag.Failure(err)
+		return walker.attemptFailure(ctx, id, err)
 	}
 	ch := make(chan dag.Result, 1)
 	go func() {
@@ -87,16 +101,15 @@ func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex)
 	}()
 	select {
 	case <-ctx.Done():
-		return dag.Failure(dc.Err())
 	case result = <-ch:
-		if err := dc.Err(); err == context.DeadlineExceeded {
-			return dag.Failure(err)
-		}
-		if err := ctx.Err(); err != nil {
-			return dag.Failure(err)
-		}
-		return result
 	}
+	if dc.Err() == context.DeadlineExceeded {
+		return walker.attemptFailure(ctx, id, context.DeadlineExceeded)
+	}
+	if err := ctx.Err(); err != nil {
+		return walker.attemptFailure(ctx, id, err)
+	}
+	return result
 }
 
 // Read every plugin-owned value inside the recovery boundary. In particular,
@@ -110,7 +123,8 @@ func (walker *GraphWalker) invoke(dc starriver.DataContext, id string, executabl
 	if err := dc.Err(); err != nil {
 		return dag.Failure(err)
 	}
-	resp := walker.execute(dc, executable)
+	cfg := walker.configs[id]
+	resp := walker.execute(dc, executable, cfg.Params)
 	v := reflect.ValueOf(resp)
 	if resp == nil || v.Kind() == reflect.Pointer && v.IsNil() {
 		return dag.Failure(fmt.Errorf("task %q returned nil", id))
@@ -128,7 +142,10 @@ func (walker *GraphWalker) invoke(dc starriver.DataContext, id string, executabl
 	if task.Err != nil {
 		task.Err = componentError{message: task.Err.Error(), cause: task.Err}
 	}
-	return dag.Result{TaskState: task, Data: maps.Clone(resp.GetData()), Infrastructure: infrastructureError(task.Err)}
+	infrastructure := infrastructureError(task.Err)
+	retryable := !infrastructure && !task.Pass && task.Status == starriver.TaskStatusFailure &&
+		task.Level == starriver.FailureLevelError && cfg.Retry.Allows(task.Err)
+	return dag.Result{TaskState: task, Data: maps.Clone(resp.GetData()), Infrastructure: infrastructure, Retryable: retryable}
 }
 
 func (walker *GraphWalker) Walk(graph schedule, dc starriver.DataContext, run *dag.Execution) error {
@@ -148,7 +165,7 @@ func (walker *GraphWalker) Walk(graph schedule, dc starriver.DataContext, run *d
 	return errs.ErrorOrNil()
 }
 
-func (walker *GraphWalker) execute(dc starriver.DataContext, executable starriver.Executable) (resp starriver.Response) {
+func (walker *GraphWalker) execute(dc starriver.DataContext, executable starriver.Executable, params starriver.Params) (resp starriver.Response) {
 	if after, ok := executable.(starriver.AfterExecute); ok {
 		defer func() { after.After(dc, resp) }()
 	}
@@ -156,23 +173,22 @@ func (walker *GraphWalker) execute(dc starriver.DataContext, executable starrive
 	if p, ok := executable.(starriver.WithParameters); ok {
 		var err error
 		ap := assembleParam{id: executable.ID()}
-		tc := walker.Pipeline.GetTaskConfigure(executable.ID())
-		if param, err = ap.prepareParameter(dc, tc.Params, p.ParameterNew()); err != nil {
+		if param, err = ap.prepareParameter(dc, util.CloneConfig(params), p.ParameterNew()); err != nil {
 			if _, container := executable.(ChildRunner); container {
 				err = fmt.Errorf("%w: %w", ErrChildSetup, err)
 			}
-			return helper.NewErrorResponse(err)
+			return helper.NewErrorResponse(starriver.Permanent(err))
 		}
 	}
 	if be, ok := executable.(starriver.BeforeExecute); ok {
 		be.Before(dc)
 	}
 	if err := dc.Err(); err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	resp = executable.Execute(dc, param)
 	if resp == nil {
-		return helper.NewErrorResponse(fmt.Errorf("task %q returned nil", executable.ID()))
+		return helper.NewErrorResponse(starriver.Permanent(fmt.Errorf("task %q returned nil", executable.ID())))
 	}
 	if listener, ok := executable.(starriver.Listener); ok && resp.GetStatus() != starriver.TaskStatusBlocked {
 		if resp.IsPass() && resp.GetFailureLevel() == starriver.FailureLevelNormal {

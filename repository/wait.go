@@ -50,7 +50,7 @@ func (w *Waiting) Execute(ctx starriver.DataContext, params interface{}) starriv
 	p := params.(*WaitingParams)
 	d, err := parseDuration(p.WaitingTime)
 	if err != nil {
-		return helper.NewErrorResponse(err)
+		return helper.NewErrorResponse(starriver.Permanent(err))
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()

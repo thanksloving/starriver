@@ -144,3 +144,50 @@ func decodeConfig(data []byte, dst any) error {
 	decoder.UseNumber()
 	return decoder.Decode(dst)
 }
+
+// UnmarshalJSON accepts the same duration forms as the task timeout.
+func (p *RetryPolicy) UnmarshalJSON(data []byte) error {
+	type plain RetryPolicy
+	wire := struct {
+		*plain
+		InitialDelay   duration `json:"initial_delay"`
+		MaxDelay       duration `json:"max_delay"`
+		AttemptTimeout duration `json:"attempt_timeout"`
+	}{(*plain)(p), duration(p.InitialDelay), duration(p.MaxDelay), duration(p.AttemptTimeout)}
+	// A misspelled error filter could cause unintended repeated calls.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	p.InitialDelay = time.Duration(wire.InitialDelay)
+	p.MaxDelay = time.Duration(wire.MaxDelay)
+	p.AttemptTimeout = time.Duration(wire.AttemptTimeout)
+	return nil
+}
+
+// UnmarshalYAML rejects fractional counts before yaml.v3 truncates them to int.
+func (p *RetryPolicy) UnmarshalYAML(n *yaml.Node) error {
+	var fields struct {
+		MaxRetries yaml.Node `yaml:"max_retries"`
+	}
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	if v := fields.MaxRetries; v.Kind != 0 && v.ShortTag() != "!!int" {
+		return fmt.Errorf("retry.max_retries must be an integer")
+	}
+	type plain RetryPolicy
+	wire := struct {
+		Policy plain          `yaml:",inline"`
+		Extra  map[string]any `yaml:",inline"`
+	}{Policy: plain(*p)}
+	if err := n.Decode(&wire); err != nil {
+		return err
+	}
+	for key := range wire.Extra {
+		return fmt.Errorf("unknown retry field %q", key)
+	}
+	*p = RetryPolicy(wire.Policy)
+	return nil
+}

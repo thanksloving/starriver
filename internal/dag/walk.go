@@ -8,13 +8,6 @@ import (
 	"github.com/thanksloving/starriver"
 )
 
-// Only the scheduler updates dependency counts and outcomes. Workers receive
-// a fully prepared node context and send back one result.
-type taskResult struct {
-	id       string
-	response Result
-}
-
 type outcome uint8
 
 const (
@@ -47,7 +40,7 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 	if limit <= 0 || limit > len(g.vertices) {
 		limit = len(g.vertices)
 	}
-	completed := make(chan taskResult, limit)
+	queue := newDispatcher(limit, callback)
 	w := walkState{Execution: run, deferred: make(map[string]bool), newFailures: make(map[string]bool)}
 	finish := func(id string) {
 		for _, next := range outgoing[id] {
@@ -57,30 +50,37 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 			}
 		}
 	}
-	active := 0
-	for len(ready) > 0 || active > 0 {
-		for active < limit && len(ready) > 0 && dc.Err() == nil {
-			v := ready[0]
+	for {
+		for queue.active < limit && len(ready) > 0 && dc.Err() == nil {
+			vertex := ready[0]
 			ready = ready[1:]
-			id := v.ID()
-			node, cancel := w.prepareNode(dc, v, incoming[id])
+			id := vertex.ID()
+			node, cancel := w.prepareNode(dc, vertex, incoming[id])
 			if node == nil {
 				finish(id)
 				continue
 			}
-			active++
-			go func(vertex Vertex) {
-				defer cancel()
-				completed <- taskResult{vertex.ID(), callback(node, vertex)}
-			}(v)
+			queue.start(dispatch{vertex: vertex, node: node, cancel: cancel, retries: run.Task(id).Retries, policy: w.configs[id].Retry})
 		}
-		if active == 0 {
+		if queue.active+queue.waiting == 0 {
 			break
 		}
-		result := <-completed
-		active--
-		id, resp := result.id, result.response
+		result := queue.next()
+		task, resp := result.task, result.response
+		id := task.vertex.ID()
+		if resp.Retryable && task.policy != nil && task.retries < task.policy.MaxRetries {
+			err := task.node.Err()
+			if err == nil {
+				queue.retry(task)
+				continue
+			}
+			resp = Failure(err)
+		}
+		task.cancel()
 		wasBlocked := run.Task(id).Status == starriver.TaskStatusBlocked
+		if resp.Status == starriver.TaskStatusBlocked {
+			resp.Retries = task.retries
+		}
 		w.complete(dc, id, resp)
 		if len(resp.Data) > 0 || wasBlocked {
 			dc.SetCurrentNodeData(id, resp.Data)

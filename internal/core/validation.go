@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/thanksloving/starriver"
 )
@@ -59,7 +60,8 @@ func (p *plan) validateParams(task *starriver.Task, node starriver.Node, inputs 
 			if len(child.Pipeline) > 0 && &child.Pipeline[0] == &p.definition.Pipeline[0] {
 				return fmt.Errorf("recursive subpipeline nesting in task %q", task.ID)
 			}
-			nested, err := compile(child, p.catalog, p.depth+1, nil)
+			nested := p.children[task.ID]
+			nested.compiled, err = nested.source.compile(child, nil)
 			if err != nil {
 				return fmt.Errorf("child %q: %w", child.Name, err)
 			}
@@ -108,4 +110,23 @@ func staticParam(p starriver.Param) (bool, error) {
 		return false, fmt.Errorf("unsupported parameter type %q", p.Type)
 	}
 	return static, nil
+}
+
+func validateRetry(p *starriver.RetryPolicy) error {
+	if p == nil {
+		return nil
+	}
+	switch {
+	case p.MaxRetries < 0:
+		return fmt.Errorf("retry.max_retries must be non-negative")
+	case p.MaxRetries == math.MaxInt:
+		return fmt.Errorf("retry.max_retries plus the initial attempt overflows int")
+	case p.InitialDelay < 0:
+		return fmt.Errorf("retry.initial_delay must be non-negative")
+	case p.MaxDelay < 0 || p.MaxDelay != 0 && p.MaxDelay < p.InitialDelay:
+		return fmt.Errorf("retry.max_delay must be zero or at least initial_delay")
+	case p.AttemptTimeout < 0:
+		return fmt.Errorf("retry.attempt_timeout must be non-negative")
+	}
+	return nil
 }

@@ -10,6 +10,7 @@ import (
 )
 
 type nodeDataContext struct {
+	retries        int
 	PrevTaskIDList []string
 	Properties     map[string]interface{}
 	mu             sync.RWMutex
@@ -18,12 +19,17 @@ type nodeDataContext struct {
 	starriver.DataContext
 }
 
-func newNodeDataContext(dataContext starriver.DataContext, timeout *time.Duration) (newContext *nodeDataContext, cancel context.CancelFunc) {
+func newNodeDataContext(dataContext starriver.DataContext, timeout *time.Duration) (*nodeDataContext, context.CancelFunc) {
+	return newNodeWithParent(dataContext, dataContext.Context(), timeout)
+}
+
+func newNodeWithParent(dataContext starriver.DataContext, parent context.Context, timeout *time.Duration) (*nodeDataContext, context.CancelFunc) {
 	var ctx context.Context
+	var cancel context.CancelFunc
 	if timeout != nil {
-		ctx, cancel = context.WithTimeout(dataContext.Context(), *timeout)
+		ctx, cancel = context.WithTimeout(parent, *timeout)
 	} else {
-		ctx, cancel = context.WithCancel(dataContext.Context())
+		ctx, cancel = context.WithCancel(parent)
 	}
 	return &nodeDataContext{
 		ctx:         ctx,
@@ -32,6 +38,21 @@ func newNodeDataContext(dataContext starriver.DataContext, timeout *time.Duratio
 		Properties:  make(map[string]interface{}),
 	}, cancel
 }
+
+// Attempts share the admitted inputs and the task deadline. A component's
+// local context changes and writes after cancellation stay in that attempt.
+func (ndc *nodeDataContext) newAttempt(timeout time.Duration) (*nodeDataContext, context.CancelFunc) {
+	var limit *time.Duration
+	if timeout > 0 {
+		limit = &timeout
+	}
+	attempt, cancel := newNodeWithParent(ndc.DataContext, ndc.Context(), limit)
+	attempt.PrevTaskIDList = ndc.PrevTaskIDList
+	attempt.AppendProperties(ndc.Properties)
+	return attempt, cancel
+}
+
+func (ndc *nodeDataContext) Attempt() int { return ndc.retries + 1 }
 
 func (ndc *nodeDataContext) AppendProperties(properties map[string]interface{}) {
 	for k, v := range properties {

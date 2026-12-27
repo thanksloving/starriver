@@ -111,6 +111,18 @@ func checkFields(raw any, typ reflect.Type, path, component string) error {
 		return nil
 	}
 	switch typ.Kind() {
+	case reflect.Int:
+		// Validate counts before a nested YAML literal is converted to JSON,
+		// where a value like 1.0 would be indistinguishable from the integer 1.
+		switch n := raw.(type) {
+		case int:
+			return nil
+		case json.Number:
+			if _, err := n.Int64(); err == nil {
+				return nil
+			}
+		}
+		return fmt.Errorf("%s: expected an integer", path)
 	case reflect.Slice:
 		items, _ := raw.([]any)
 		for i, item := range items {
@@ -142,7 +154,9 @@ func checkFields(raw any, typ reflect.Type, path, component string) error {
 			}
 			var field reflect.Type
 			for i := 0; i < typ.NumField(); i++ {
-				if f := typ.Field(i); f.Tag.Get("json") == key {
+				f := typ.Field(i)
+				name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+				if name == key {
 					field = f.Type
 					break
 				}
