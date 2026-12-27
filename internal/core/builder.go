@@ -8,11 +8,10 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/definition"
 	"github.com/thanksloving/starriver/internal/util"
 	"github.com/thanksloving/starriver/registry"
 )
-
-const maxChildDepth = 32
 
 // ChildRunner identifies container nodes. The named parameter holds their
 // child definition and may be provided either statically or at run time.
@@ -119,8 +118,8 @@ func recoverBuild(name string, err *error) {
 
 func (c compiler) compile(pc starriver.PipelineConf, executors map[string]starriver.Executable) (_ *plan, err error) {
 	defer recoverBuild(pc.Name, &err)
-	if c.depth > maxChildDepth {
-		return nil, fmt.Errorf("subpipeline nesting exceeds %d levels (possible recursive definition)", maxChildDepth)
+	if c.depth > definition.MaxChildDepth {
+		return nil, fmt.Errorf("subpipeline nesting exceeds %d levels (possible recursive definition)", definition.MaxChildDepth)
 	}
 	limit := 10
 	if pc.Concurrency != nil {

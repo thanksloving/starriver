@@ -31,6 +31,9 @@ type (
 	}
 
 	Option func(*RiverEngine)
+
+	// ContextOption configures a pipeline execution.
+	ContextOption = core.ContextOption
 )
 
 var (
@@ -38,6 +41,8 @@ var (
 	// SetObserver enables events for a run and its nested workflows.
 	// Pass nil to disable an engine observer for this run.
 	SetObserver = core.SetObserver
+	// SetTracer propagates tracing context through a run and its children.
+	SetTracer = core.SetTracer
 	// TraceFromContext returns the current pipeline or attempt identity.
 	TraceFromContext = observe.TraceFromContext
 	// SetChildEventHandler opts into events for nested pipelines.

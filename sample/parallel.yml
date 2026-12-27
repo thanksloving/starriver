@@ -1,0 +1,58 @@
+name: Daily digest
+concurrency: 4
+result: [cards, title]
+pipeline:
+  - task: extract
+    name: RegExp
+    config:
+      params:
+        - {name: Expr, type: literal, literal: '[A-Z][a-z]+'}
+        - {name: Content, type: literal, literal: 'Osaka, Singapore, Berlin, Lisbon'}
+  - task: render_cards
+    name: Loop
+    depends:
+      - task: extract
+        condition: {key: Match, operator: '==', value: true}
+    config:
+      params:
+        - {name: Items, type: variable, variable: Result}
+        - {name: Parallelism, type: literal, literal: 2}
+        - name: PipelineConf
+          type: literal
+          literal:
+            name: City card
+            result: [label]
+            pipeline:
+              - task: prepare
+                name: Wait
+                config:
+                  params: [{name: WaitingTime, type: literal, literal: 30ms}]
+              - task: format
+                name: Template
+                depends: [{task: prepare}]
+                config:
+                  params:
+                    - {name: Template, type: literal, literal: '{{ str "loop_item" }}'}
+                    - {name: OutputKey, type: literal, literal: label}
+  - task: heading
+    name: Template
+    depends: [{task: extract}]
+    config:
+      params:
+        - {name: Template, type: literal, literal: 'City highlights'}
+        - {name: OutputKey, type: literal, literal: title}
+  - task: no_matches
+    name: Template
+    depends:
+      - task: extract
+        condition: {key: Match, operator: '==', value: false}
+    config:
+      params:
+        - {name: Template, type: literal, literal: 'No cities found'}
+        - {name: OutputKey, type: literal, literal: title}
+  - task: collect
+    name: ReShareDataNode
+    depends: [{task: render_cards}, {task: heading}]
+    config:
+      params:
+        - {name: Data, type: literal, literal: {Results: cards, title: title}}

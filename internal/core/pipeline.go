@@ -21,6 +21,7 @@ type pipeline struct {
 	lock      sync.RWMutex
 	started   bool
 	execution *dag.Execution
+	log       *observe.Log
 	traceID   string // Root trace restored from a checkpoint, if any.
 }
 
@@ -163,10 +164,7 @@ func (p *pipeline) run(dc starriver.DataContext, span *observe.Span) (result sta
 	}
 	result.Error = p.walker.Walk(p.graph, dc, p.execution)
 	tasks := p.execution.Snapshot()
-	result.State = make(map[string]starriver.TaskStatus, len(tasks))
-	for id, task := range tasks {
-		result.State[id] = task.Status
-	}
+	result.State = statuses(tasks)
 	if result.Error != nil {
 		result.Status = starriver.PipelineStatusFailure
 		return
@@ -174,7 +172,7 @@ func (p *pipeline) run(dc starriver.DataContext, span *observe.Span) (result sta
 	for _, state := range result.State {
 		if state == starriver.TaskStatusBlocked {
 			result.Status = starriver.PipelineStatusBlocked
-			snapshot, err := p.checkpoint(dc, tasks)
+			snapshot, err := p.checkpoint(dc, tasks, false)
 			if err != nil {
 				result.Status = starriver.PipelineStatusFailure
 				result.Error = fmt.Errorf("%w for pipeline %q: %w", ErrCheckpoint, p.definition.Name, err)

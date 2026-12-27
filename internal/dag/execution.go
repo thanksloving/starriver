@@ -3,6 +3,7 @@ package dag
 import (
 	"maps"
 	"sync"
+	"time"
 
 	"github.com/thanksloving/starriver"
 )
@@ -15,6 +16,7 @@ type TaskState struct {
 	Level   starriver.FailureLevel
 	Handled bool
 	Retries int             `json:",omitempty"`
+	RetryAt *time.Time      `json:",omitempty"`
 	Matches map[string]bool `json:",omitempty"`
 	Err     error           `json:"-"`
 }
@@ -22,9 +24,13 @@ type TaskState struct {
 // Execution belongs to one pipeline run. Only the scheduler writes during a
 // walk. Components may concurrently inspect progress through Pipeline.
 type Execution struct {
-	mu      sync.RWMutex
-	tasks   map[string]TaskState
-	configs map[string]starriver.TaskConfigure
+	// Optional synchronous persistence barrier, owned by the scheduler.
+	Save       func(map[string]TaskState, bool) error
+	SaveError  error
+	Recovering bool
+	mu         sync.RWMutex
+	tasks      map[string]TaskState
+	configs    map[string]starriver.TaskConfigure
 }
 
 func NewExecution(tasks map[string]TaskState, configs map[string]starriver.TaskConfigure) *Execution {

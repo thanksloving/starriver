@@ -19,5 +19,12 @@ vendor/
 
 # Go workspace file
 go.work
+go.work.sum
 
 .idea/
+
+# Local execution history and generated sample reports
+/.runs/
+/plan.html
+/run.html
+/replay.html

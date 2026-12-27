@@ -150,6 +150,9 @@ func (walker *GraphWalker) invoke(dc starriver.DataContext, id string, executabl
 
 func (walker *GraphWalker) Walk(graph schedule, dc starriver.DataContext, run *dag.Execution) error {
 	failures := graph.Walk(dc, run, walker.callback)
+	if run.SaveError != nil {
+		return run.SaveError
+	}
 	ids := make([]string, 0, len(failures))
 	for id := range failures {
 		ids = append(ids, id)

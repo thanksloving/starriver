@@ -1,6 +1,15 @@
 package starriver
 
-import "time"
+import (
+	"context"
+	"time"
+)
+
+// SpanStarter begins a pipeline, task or attempt span. Return a value-only child of ctx
+// to propagate trace metadata to components, and an optional callback for
+// retries and the final event. Starts may overlap across tasks. Keep both
+// callbacks short. Errors may contain sensitive component data.
+type SpanStarter func(ctx context.Context, start Event) (context.Context, func(Event, error))
 
 // Observer receives a value snapshot of a workflow event. It should return
 // promptly. Events are serialized within a run, including its children.
@@ -35,14 +44,19 @@ type TraceContext struct {
 // the wait for execution capacity. Error may contain component-supplied text.
 type Event struct {
 	TraceContext
-	Kind           EventKind      `json:"kind"`
-	Time           time.Time      `json:"time"`
-	Duration       time.Duration  `json:"duration_ns,omitempty"`
-	RequestID      string         `json:"request_id"`
-	Pipeline       string         `json:"pipeline"`
-	TaskID         string         `json:"task_id,omitempty"`
-	Component      string         `json:"component,omitempty"`
-	Attempt        int            `json:"attempt,omitempty"`
+	// Topology is a detached graph on pipeline.started only.
+	Topology  *Topology     `json:"topology,omitempty"`
+	Kind      EventKind     `json:"kind"`
+	Time      time.Time     `json:"time"`
+	Duration  time.Duration `json:"duration_ns,omitempty"`
+	RequestID string        `json:"request_id"`
+	Pipeline  string        `json:"pipeline"`
+	TaskID    string        `json:"task_id,omitempty"`
+	Component string        `json:"component,omitempty"`
+	Attempt   int           `json:"attempt,omitempty"`
+	// Iteration is one-based within an immediate Loop child. Zero means
+	// the pipeline was not started by a Loop.
+	Iteration      int            `json:"iteration,omitempty"`
 	PipelineStatus PipelineStatus `json:"pipeline_status,omitempty"`
 	TaskStatus     TaskStatus     `json:"task_status,omitempty"`
 	// Pass applies to finished attempts and the final task routing decision.

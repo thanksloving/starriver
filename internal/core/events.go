@@ -5,6 +5,11 @@ import (
 	"github.com/thanksloving/starriver/internal/observe"
 )
 
+// SetTracer propagates tracing context alongside ordinary observers.
+func SetTracer(start starriver.SpanStarter) ContextOption {
+	return func(dc *dataContext) { observe.SetTracer(dc, start) }
+}
+
 // SetObserver enables execution events for a data context.
 func SetObserver(observer starriver.Observer) ContextOption {
 	return func(dc *dataContext) { observe.SetObserver(dc, observer) }
@@ -15,14 +20,15 @@ func SetObserver(observer starriver.Observer) ContextOption {
 func StartObservation(dc starriver.DataContext, target starriver.Pipeline, fallback starriver.Observer) *observe.Span {
 	// A decorator may forward Run to the pipeline that owns the context.
 	var tasks []starriver.Task
+	var log *observe.Log
 	var traceID string
 	if p, ok := dc.Pipeline().(*pipeline); ok {
-		tasks, traceID = p.definition.Pipeline, p.traceID
+		tasks, traceID, log = p.definition.Pipeline, p.traceID, p.log
 	}
 	if source, ok := dc.(*dataContext); ok && traceID == "" {
 		traceID = source.traceID
 	}
-	return observe.StartPipeline(dc, target, tasks, traceID, fallback)
+	return observe.StartPipeline(dc, target, tasks, traceID, fallback, log)
 }
 
 type forwardedRunKey struct{}

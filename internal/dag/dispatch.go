@@ -66,11 +66,19 @@ func (q *dispatcher) start(task dispatch) {
 	}()
 }
 
-func (q *dispatcher) retry(task dispatch, err error) {
+func (q *dispatcher) retry(task dispatch, err error) time.Time {
+	task.retries++
+	delay := task.policy.Delay(task.retries)
+	task.span.Retry(task.retries, delay, err)
+	at := time.Now().Add(delay)
+	q.wait(task, delay)
+	return at
+}
+
+// A recovered delay also goes through the scheduler handoff. It does not
+// consume a slot or emit a second retry.scheduled event.
+func (q *dispatcher) wait(task dispatch, delay time.Duration) {
 	q.waiting++
-	number := task.retries + 1
-	delay := task.policy.Delay(number)
-	task.span.Retry(number, delay, err)
 	go func() {
 		if delay > 0 {
 			timer := time.NewTimer(delay)
@@ -98,11 +106,9 @@ func (q *dispatcher) next() taskResult {
 		case task := <-ready:
 			q.waiting--
 			// Cancellation and the handoff can both win the sender's select.
-			// Charge only retries that have actually been dispatched.
 			if err := task.node.Err(); err != nil {
 				return taskResult{task: task, response: Failure(err)}
 			}
-			task.retries++
 			q.start(task)
 		case result := <-q.results:
 			if result.expiredInQueue {

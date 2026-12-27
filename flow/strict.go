@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/definition"
 )
 
 // LoadPipelineByYamlStrict checks field names throughout a workflow, including
@@ -164,7 +165,7 @@ func checkFields(raw any, typ reflect.Type, path, component string) error {
 			if field == nil {
 				return fmt.Errorf("%s: unknown field %q", path, key)
 			}
-			if typ == paramType && key == "literal" && obj["name"] == "PipelineConf" && (component == "Loop" || component == "SubPipeline") {
+			if typ == paramType && key == "literal" && definition.IsChildParameter(component, obj["name"]) {
 				field = pipelineType
 			}
 			if err := checkFields(value, field, path+"."+key, component); err != nil {

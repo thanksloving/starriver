@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 type observerKey struct{}
@@ -19,8 +20,10 @@ type spanKey struct{}
 type sink struct {
 	mu         sync.Mutex
 	observer   starriver.Observer
+	log        *Log
+	tracer     starriver.SpanStarter
 	delivering bool
-	pending    []starriver.Event
+	pending    []delivery
 	done       chan struct{}
 }
 
@@ -38,6 +41,7 @@ type Span struct {
 	sink       *sink
 	start      starriver.Event
 	parent     *Span
+	trace      func() trace
 	components map[string]string
 
 	// Guarded by sink.mu.
@@ -48,6 +52,13 @@ type Span struct {
 
 func (s *Span) Bind(dc starriver.DataContext) {
 	if s != nil {
+		if s.trace != nil {
+			if binder, ok := dc.(interface{ BindTraceContext(context.Context) }); ok {
+				if ctx := s.trace().ctx; ctx != nil {
+					binder.BindTraceContext(ctx)
+				}
+			}
+		}
 		dc.WithValue(spanKey{}, s)
 	}
 }
@@ -84,8 +95,14 @@ func (out *sink) unlockAndDeliver() {
 		batch := out.pending
 		out.pending = nil
 		out.mu.Unlock()
-		for _, event := range batch {
-			out.notify(event)
+		for _, d := range batch {
+			if d.trace != nil {
+				d.report()
+			}
+			event := d.event
+			if out.observer != nil {
+				out.notify(event)
+			}
 			if event.Kind == starriver.EventPipelineFinished && event.ParentSpanID == "" {
 				close(out.done)
 			}
@@ -100,7 +117,7 @@ func (out *sink) unlockAndDeliver() {
 	out.mu.Unlock()
 }
 
-func (out *sink) start(parent *Span, event starriver.Event) *Span {
+func (out *sink) start(ctx context.Context, parent *Span, event starriver.Event) *Span {
 	out.mu.Lock()
 	defer out.unlockAndDeliver()
 	if parent != nil {
@@ -114,6 +131,12 @@ func (out *sink) start(parent *Span, event starriver.Event) *Span {
 		event.Time = time.Now()
 	}
 	s := &Span{sink: out, parent: parent, start: event}
+	// The graph belongs to this single notification. Child events never
+	// retain it and a tracer cannot mutate another subscriber's copy.
+	s.start.Topology = nil
+	if out.tracer != nil {
+		s.trace = newTrace(out.tracer, ctx, s.start)
+	}
 	if parent != nil {
 		if parent.children == nil {
 			parent.children = make(map[*Span]struct{})
@@ -123,13 +146,23 @@ func (out *sink) start(parent *Span, event starriver.Event) *Span {
 			parent.lastAttempt = event.Attempt
 		}
 	}
-	out.pending = append(out.pending, event)
+	s.enqueue(event, nil)
 	return s
 }
 
-func (s *Span) finish(event starriver.Event) {
+func (s *Span) enqueue(event starriver.Event, err error) {
+	if s.sink.log != nil {
+		s.sink.log.append(event)
+		if s.sink.observer != nil && event.Topology != nil {
+			event.Topology = util.CloneConfig(event.Topology)
+		}
+	}
+	s.sink.pending = append(s.sink.pending, delivery{event: event, trace: s.trace, err: err})
+}
+
+func (s *Span) finish(event starriver.Event, err error) {
 	s.sink.mu.Lock()
-	s.closeLocked(event)
+	s.closeLocked(event, err)
 	s.sink.unlockAndDeliver()
 	if s.parent == nil {
 		<-s.sink.done
@@ -138,7 +171,7 @@ func (s *Span) finish(event starriver.Event) {
 
 // A timeout can return control to the scheduler before a nested run exits.
 // Close descendants first and suppress late starts, retries and completions.
-func (s *Span) closeLocked(event starriver.Event) {
+func (s *Span) closeLocked(event starriver.Event, err error) {
 	if s.closed {
 		return
 	}
@@ -153,7 +186,11 @@ func (s *Span) closeLocked(event starriver.Event) {
 		} else {
 			interrupted.TaskStatus = starriver.TaskStatusFailure
 		}
-		child.closeLocked(interrupted)
+		cause := err
+		if cause == nil {
+			cause = context.Canceled
+		}
+		child.closeLocked(interrupted, cause)
 	}
 	s.closed = true
 	if s.parent != nil {
@@ -169,5 +206,5 @@ func (s *Span) closeLocked(event starriver.Event) {
 	}
 	event.Time = time.Now()
 	event.Duration = event.Time.Sub(s.start.Time)
-	s.sink.pending = append(s.sink.pending, event)
+	s.enqueue(event, err)
 }

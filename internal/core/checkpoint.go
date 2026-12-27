@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -24,23 +25,41 @@ type checkpoint struct {
 	Definition string
 	Tasks      map[string]dag.TaskState
 	Errors     map[string]string
-	TraceID    string `json:",omitempty"`
+	ErrorKinds map[string]string `json:",omitempty"`
+	TraceID    string            `json:",omitempty"`
+	Running    bool              `json:",omitempty"`
 }
 
-func (p *pipeline) fingerprint() (string, error) {
-	data, err := json.Marshal(p.definition)
+func fingerprint(value any) (string, error) {
+	data, err := json.Marshal(value)
 	if err != nil {
-		return "", fmt.Errorf("fingerprint definition: %w", err)
+		return "", err
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 
-func (p *pipeline) checkpoint(dc starriver.DataContext, tasks map[string]dag.TaskState) ([]byte, error) {
-	digest, err := p.fingerprint()
+// JSON stores restore structs as maps. Normalize key order without rounding
+// dynamic numbers. Definition fingerprints retain their original encoding.
+func inputDigest(value any) (string, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var normalized any
+	if err := decoder.Decode(&normalized); err != nil {
+		return "", err
+	}
+	return fingerprint(normalized)
+}
+
+func (p *pipeline) checkpoint(dc starriver.DataContext, tasks map[string]dag.TaskState, running bool) ([]byte, error) {
+	digest, err := fingerprint(p.definition)
 	if err != nil {
 		return nil, err
 	}
-	cp := checkpoint{Version: checkpointVersion, Definition: digest, Tasks: tasks, Errors: make(map[string]string)}
+	cp := checkpoint{Version: checkpointVersion, Running: running, Definition: digest, Tasks: tasks, Errors: make(map[string]string)}
 	// Children inherit the active trace. Only the root needs to save its ID.
 	cp.TraceID = p.traceID
 	if trace, ok := observe.TraceFromContext(dc.Context()); ok && trace.ParentSpanID == "" {
@@ -49,6 +68,12 @@ func (p *pipeline) checkpoint(dc starriver.DataContext, tasks map[string]dag.Tas
 	for id, t := range tasks {
 		if t.Err != nil && !t.Pass && !t.Handled {
 			cp.Errors[id] = t.Err.Error()
+			if kind := errorKind(t.Err); kind != "" {
+				if cp.ErrorKinds == nil {
+					cp.ErrorKinds = make(map[string]string)
+				}
+				cp.ErrorKinds[id] = kind
+			}
 		}
 	}
 	data, err := json.Marshal(cp)
@@ -67,14 +92,14 @@ func Rebuild(ctx context.Context, conf starriver.PipelineConf, states map[string
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := p.restore(ctx, states, store); err != nil {
+	if err := p.restore(ctx, states, store, false); err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", ErrCheckpoint, err)
 	}
 	opts = append(opts, SetSharedDataStore(store))
 	return NewDataContext(ctx, p, initial, opts...), p, nil
 }
 
-func (p *pipeline) restore(ctx context.Context, states map[string]starriver.TaskStatus, store starriver.SharedDataStore) error {
+func (p *pipeline) restore(ctx context.Context, states map[string]starriver.TaskStatus, store starriver.SharedDataStore, running bool) error {
 	if store == nil || len(states) != len(p.configs) {
 		return fmt.Errorf("missing snapshot or incomplete task state")
 	}
@@ -82,7 +107,7 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 	var cp checkpoint
 	if !exists {
 		legacy, ok := store.(interface{ HasLegacySnapshot() bool })
-		if !ok || !legacy.HasLegacySnapshot() {
+		if running || !ok || !legacy.HasLegacySnapshot() {
 			return errors.New("missing checkpoint metadata")
 		}
 	} else {
@@ -93,10 +118,13 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 		if err := json.Unmarshal([]byte(data), &cp); err != nil {
 			return err
 		}
+		if cp.Running != running {
+			return errors.New("checkpoint progress does not match run status")
+		}
 		if cp.Version != 1 && cp.Version != checkpointVersion {
 			return fmt.Errorf("unsupported checkpoint version %d", cp.Version)
 		}
-		digest, err := p.fingerprint()
+		digest, err := fingerprint(p.definition)
 		if err != nil {
 			return err
 		}
@@ -131,21 +159,63 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 		default:
 			return fmt.Errorf("invalid checkpoint status for task %q", id)
 		}
-		if task.Retries != 0 && (status != starriver.TaskStatusBlocked || cfg.Retry == nil || task.Retries < 0 || task.Retries > cfg.Retry.MaxRetries) {
+		pending := status == starriver.TaskStatusBlocked || (running && status == starriver.TaskStatusInit)
+		if task.Retries != 0 && (!pending || cfg.Retry == nil || task.Retries < 0 || task.Retries > cfg.Retry.MaxRetries) {
 			return fmt.Errorf("invalid retry count for task %q", id)
 		}
+		if task.RetryAt != nil && (!running || task.Retries <= 0) {
+			return fmt.Errorf("invalid retry time for task %q", id)
+		}
 		if msg, ok := cp.Errors[id]; ok {
-			task.Err = errors.New(msg)
+			task.Err = restoreError(msg, cp.ErrorKinds[id])
 		}
 		tasks[id] = task
 	}
-	if !blocked {
+	if !blocked && !running {
 		return errors.New("checkpoint has no blocked tasks")
 	}
 	p.traceID = cp.TraceID
 	p.execution = dag.NewExecution(tasks, p.configs)
-	p.status = starriver.PipelineStatusBlocked
+	if !running || blocked {
+		p.status = starriver.PipelineStatusBlocked
+	}
+	p.execution.Recovering = running
 	return nil
+}
+
+// Retain the public failure semantics even when an earlier worker's
+// concrete error type is unavailable after a process restart.
+func errorKind(err error) string {
+	// Retryable and Timeout can be implemented by application code.
+	defer func() { _ = recover() }()
+	var marker starriver.RetryableError
+	var timed interface{ Timeout() bool }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timed) && timed.Timeout():
+		return "timeout"
+	case errors.As(err, &marker):
+		if marker.Retryable() {
+			return "transient"
+		}
+		return "permanent"
+	}
+	return ""
+}
+
+func restoreError(msg, kind string) error {
+	switch kind {
+	case "canceled":
+		return componentError{message: msg, cause: context.Canceled}
+	case "timeout":
+		return componentError{message: msg, cause: context.DeadlineExceeded}
+	case "transient":
+		return starriver.Transient(errors.New(msg))
+	case "permanent":
+		return starriver.Permanent(errors.New(msg))
+	}
+	return errors.New(msg)
 }
 
 // Earlier snapshots stored only task statuses. Do not guess ambiguous

@@ -1,11 +1,13 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/builtin"
+	"github.com/thanksloving/starriver/internal/observe"
 )
 
 // Child execution inherits policy but never its parent's mutable store or
@@ -33,6 +35,9 @@ func infrastructureError(err error) bool {
 }
 
 type ChildRequest struct {
+	// A Loop can cancel peer iterations without stopping the parent.
+	Context    context.Context
+	Iteration  int
 	TaskID     string
 	Definition starriver.PipelineConf
 	Input      map[string]any
@@ -40,10 +45,25 @@ type ChildRequest struct {
 	Checkpoint *ChildCheckpoint
 }
 
+// ChildLimit caps worker creation before iterations start waiting for
+// shared leaf slots. Siblings still compete for the live budget.
+func ChildLimit(parent starriver.DataContext, limit int) int {
+	if p, ok := parent.Pipeline().(*pipeline); ok {
+		for b := p.walker.budget; b != nil; b = b.parent {
+			limit = min(limit, cap(b.slots))
+		}
+	}
+	return limit
+}
+
 // RunChild reports setup and checkpoint errors separately from business
 // failures so the loop policy can only suppress the latter.
 func RunChild(parent starriver.DataContext, req ChildRequest) (starriver.Result, error) {
-	if err := parent.Err(); err != nil {
+	ctx := req.Context
+	if ctx == nil {
+		ctx = parent.Context()
+	}
+	if err := ctx.Err(); err != nil {
 		return starriver.Result{}, err
 	}
 	var child *pipeline
@@ -66,7 +86,6 @@ func RunChild(parent starriver.DataContext, req ChildRequest) (starriver.Result,
 	if err != nil {
 		return starriver.Result{}, fmt.Errorf("%w: build child %q: %w", ErrChildSetup, req.Definition.Name, err)
 	}
-	ctx := parent.Context()
 	policy, _ := ctx.Value(childOptionsKey{}).(childOptions)
 	opts := []ContextOption{SetRequestID(req.RequestID), SetChildEventHandler(policy.events)}
 	if policy.logger != nil {
@@ -81,17 +100,27 @@ func RunChild(parent starriver.DataContext, req ChildRequest) (starriver.Result,
 	if store == nil {
 		return starriver.Result{}, fmt.Errorf("%w: nil child store", ErrChildSetup)
 	}
+	scope, err := childScope(ctx, req)
+	if err != nil {
+		return starriver.Result{}, err
+	}
+	running := scope != nil && scope.progress.Running
+	if running {
+		req.Checkpoint = &ChildCheckpoint{State: scope.progress.State, Snapshot: scope.progress.Snapshot}
+	}
 	if cp := req.Checkpoint; cp != nil {
 		req.Input = nil // The child may already have updated or removed its initial values.
 		if err := store.Unmarshal(cp.Snapshot); err != nil {
 			return starriver.Result{}, fmt.Errorf("%w: restore child data: %w", ErrCheckpoint, err)
 		}
-		if err := child.restore(ctx, cp.State, store); err != nil {
+		if err := child.restore(ctx, cp.State, store, running); err != nil {
 			return starriver.Result{}, fmt.Errorf("%w: restore child: %w", ErrCheckpoint, err)
 		}
 	}
 	opts = append(opts, SetSharedDataStore(store))
 	dc := NewDataContext(ctx, child, req.Input, opts...)
+	observe.SetIteration(dc, req.Iteration)
+	scope.attach(dc, child)
 	NotifyStart(policy.events, dc, child.GetStatus())
 	result := child.Run(dc)
 	NotifyEnd(policy.events, dc, result.Status)

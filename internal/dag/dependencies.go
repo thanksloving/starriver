@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 // Evaluate a conditional edge once, when its source becomes conclusive.
@@ -116,7 +117,7 @@ func evaluate(dc *nodeDataContext, edge Edge) (bool, error) {
 	if !ok {
 		return true, nil
 	}
-	source := &nodeDataContext{ctx: dc.Context(), DataContext: dc.DataContext, PrevTaskIDList: []string{edge.Source().ID()}, Properties: edge.Properties()}
+	source := &nodeDataContext{RunContext: util.NewRunContext(dc.Context(), nil), parentData: dc.parentData, PrevTaskIDList: []string{edge.Source().ID()}, Properties: edge.Properties()}
 	match, err := condition.Match(source)
 	if dc.Err() != nil {
 		err = dc.Err()

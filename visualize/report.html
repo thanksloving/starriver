@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<title>{{if .Name}}{{.Name}} · {{end}}StarRiver</title>
+<style>{{template "report.css"}}</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="31" height="31" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="9" fill="#5146d8"/>
+      <path d="M7 23c0-12 17-1 17-14M7 23c0-8 6-7 6-14" fill="none" stroke="white" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="7" cy="23" r="2.6" fill="white"/><circle cx="13" cy="9" r="2.6" fill="#c6c1ff"/>
+      <path d="M24 3l1.6 4.4L30 9l-4.4 1.6L24 15l-1.6-4.4L18 9l4.4-1.6z" fill="white"/>
+    </svg>
+    <strong>StarRiver</strong><span class="divider"></span><span class="product">Workflow explorer</span>
+  </div>
+  <div class="tabs" aria-label="Display mode">
+    <button id="graphButton" aria-pressed="true"><svg viewBox="0 0 20 20"><path d="M5 10h4V5h5M9 10v5h5"/><circle cx="4" cy="10" r="2"/><circle cx="16" cy="5" r="2"/><circle cx="16" cy="15" r="2"/></svg>Graph</button>
+    <button id="listButton" aria-pressed="false"><svg viewBox="0 0 20 20"><path d="M3 5h1m3 0h10M3 10h1m3 0h10M3 15h1m3 0h10"/></svg>Tasks</button>
+  </div>
+  <div class="mode" id="mode"></div>
+</header>
+<main>
+  <section class="workspace">
+    <div class="overview">
+      <nav id="crumbs" aria-label="Workflow path"></nav>
+      <div class="line title"><h1 id="name"></h1><span id="state"></span></div>
+      <div class="line" id="summary"></div>
+    </div>
+    <div class="canvas" id="canvas" aria-label="Dependency graph">
+      <div id="plane">
+        <svg id="edges" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+        <div id="nodes"></div>
+      </div>
+      <div class="controls">
+        <button id="minus" title="Zoom out" aria-label="Zoom out">−</button>
+        <button id="percent" title="Reset zoom">100%</button>
+        <button id="plus" title="Zoom in" aria-label="Zoom in">+</button>
+        <span class="divider"></span>
+        <button id="fit" title="Fit graph" aria-label="Fit graph"><svg viewBox="0 0 20 20"><path d="M3 7V3h4m6 0h4v4m0 6v4h-4m-6 0H3v-4"/></svg></button>
+      </div>
+    </div>
+    <div id="list" hidden></div>
+    <footer id="legend"></footer>
+  </section>
+  <aside id="inspector" aria-label="Task details">
+    <div class="line aside-title"><h2>Task details</h2><button id="close" title="Close details" aria-label="Close details">×</button></div>
+    <div id="detail"></div>
+  </aside>
+</main>
+<script>const root = {{.}};
+{{template "report.js"}}</script>
+</body>
+</html>

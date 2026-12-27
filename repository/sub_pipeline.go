@@ -7,6 +7,7 @@ import (
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
 	"github.com/thanksloving/starriver/internal/core"
+	"github.com/thanksloving/starriver/internal/definition"
 	"github.com/thanksloving/starriver/registry"
 )
 
@@ -23,7 +24,7 @@ type (
 
 var _ starriver.Executable = (*subPipelineComponent)(nil)
 
-func (*subPipelineComponent) ChildPipelineParameter() string { return "PipelineConf" }
+func (*subPipelineComponent) ChildPipelineParameter() string { return definition.ChildParameter }
 
 func registerSubPipeline() {
 	registry.Register("SubPipeline", "子流程节点，允许在当前流程中嵌入并执行另一个流程",
@@ -32,7 +33,7 @@ func registerSubPipeline() {
 		},
 		registry.Input([]starriver.InputParam{
 			{
-				Key:      "PipelineConf",
+				Key:      definition.ChildParameter,
 				Required: true,
 				Desc:     "子流程的配置 (starriver.PipelineConf)",
 			},
