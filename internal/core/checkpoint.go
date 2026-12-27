@@ -9,6 +9,7 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/observe"
 )
 
 // The empty node ID is reserved by the builder. Keeping metadata in node
@@ -23,6 +24,7 @@ type checkpoint struct {
 	Definition string
 	Tasks      map[string]dag.TaskState
 	Errors     map[string]string
+	TraceID    string `json:",omitempty"`
 }
 
 func (p *pipeline) fingerprint() (string, error) {
@@ -39,6 +41,11 @@ func (p *pipeline) checkpoint(dc starriver.DataContext, tasks map[string]dag.Tas
 		return nil, err
 	}
 	cp := checkpoint{Version: checkpointVersion, Definition: digest, Tasks: tasks, Errors: make(map[string]string)}
+	// Children inherit the active trace. Only the root needs to save its ID.
+	cp.TraceID = p.traceID
+	if trace, ok := observe.TraceFromContext(dc.Context()); ok && trace.ParentSpanID == "" {
+		cp.TraceID = trace.TraceID
+	}
 	for id, t := range tasks {
 		if t.Err != nil && !t.Pass && !t.Handled {
 			cp.Errors[id] = t.Err.Error()
@@ -135,6 +142,7 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 	if !blocked {
 		return errors.New("checkpoint has no blocked tasks")
 	}
+	p.traceID = cp.TraceID
 	p.execution = dag.NewExecution(tasks, p.configs)
 	p.status = starriver.PipelineStatusBlocked
 	return nil

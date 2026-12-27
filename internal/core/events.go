@@ -1,6 +1,45 @@
 package core
 
-import "github.com/thanksloving/starriver"
+import (
+	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/observe"
+)
+
+// SetObserver enables execution events for a data context.
+func SetObserver(observer starriver.Observer) ContextOption {
+	return func(dc *dataContext) { observe.SetObserver(dc, observer) }
+}
+
+// StartObservation opens the engine's root span before admission so a
+// canceled wait is visible without creating any task events.
+func StartObservation(dc starriver.DataContext, target starriver.Pipeline, fallback starriver.Observer) *observe.Span {
+	// A decorator may forward Run to the pipeline that owns the context.
+	var tasks []starriver.Task
+	var traceID string
+	if p, ok := dc.Pipeline().(*pipeline); ok {
+		tasks, traceID = p.definition.Pipeline, p.traceID
+	}
+	if source, ok := dc.(*dataContext); ok && traceID == "" {
+		traceID = source.traceID
+	}
+	return observe.StartPipeline(dc, target, tasks, traceID, fallback)
+}
+
+type forwardedRunKey struct{}
+
+// RunObserved attaches the engine's span only to the admitted run.
+func RunObserved(dc starriver.DataContext, target starriver.Pipeline, span *observe.Span) starriver.Result {
+	if p, ok := target.(*pipeline); ok {
+		return p.run(dc, span)
+	}
+	if span != nil {
+		if owner, ok := dc.Pipeline().(*pipeline); ok {
+			dc.WithValue(forwardedRunKey{}, owner)
+		}
+		span.Bind(dc)
+	}
+	return target.Run(dc)
+}
 
 func NotifyStart(events starriver.EventHandler, dc starriver.DataContext, status starriver.PipelineStatus) {
 	if events == nil {

@@ -17,6 +17,7 @@ type (
 
 	dataContext struct {
 		requestID string
+		traceID   string
 		mu        sync.RWMutex
 		ctx       context.Context
 		cancel    context.CancelFunc
@@ -55,6 +56,7 @@ func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialDat
 	factory, _ := sc.SharedDataStore.(childStoreFactory)
 	sc.ctx = context.WithValue(sc.ctx, childOptionsKey{}, childOptions{logger: sc.Logger, store: factory, events: sc.childEvents, inlineJSON: builtin.UsesDefaultJSON(sc.SharedDataStore)})
 	sc.pipeline = pipeline
+	sc.traceID = sc.requestID
 	sc.requestID = fmt.Sprintf("%s#%s", pipeline.GetName(), sc.requestID)
 	sc.Configure(pipeline.GetName(), sc.requestID)
 	for k, v := range initialData {

@@ -12,6 +12,7 @@ StarRiver is a Go SDK for building and running workflows as directed acyclic gra
 - Custom components with typed parameters and outputs
 - Bounded iteration with `Loop` and nested workflows with `SubPipeline`
 - Snapshot-based resume for blocked workflows
+- Task retries, execution timing and traces across child workflows
 
 Cycles are rejected. Use `Loop` for finite iteration and `SubPipeline` for a reusable nested DAG.
 
@@ -180,6 +181,32 @@ Pass overrides as initial data to `Rebuild`. It verifies task states and the wor
 New checkpoints use version 2. The default JSON codec embeds nested snapshots directly. The reader accepts version 1. Upgrade every worker that can resume a workflow before routing version 2 snapshots to it. A fresh empty store cannot restore a workflow. Custom stores loading snapshots without version metadata must implement `HasLegacySnapshot() bool` and return true only after loading a legacy snapshot.
 
 JSON configuration and the default snapshot codec preserve dynamic numbers as `json.Number`. Use `flow.NewSharedDataStore(flow.WithCodec(codec))` with `flow.SetSharedDataStore(store)` for another codec. Custom stores may implement `NewChildStore() starriver.SharedDataStore` to supply isolated child stores.
+
+## Execution traces
+
+Run the offline example to write one JSON event per line, or attach an observer to the engine in the example above. The Go snippet uses `fmt`, `github.com/thanksloving/starriver` and its `flow` package.
+
+```sh
+go run ./sample -config sample/loop.yml -trace > events.jsonl
+```
+
+```go
+engine := flow.NewRiverEngine(flow.SetEngineObserver(func(e starriver.Event) {
+    switch e.Kind {
+    case starriver.EventRetryScheduled:
+        fmt.Printf("task=%s failed_attempt=%d retry_in=%s\n", e.TaskID, e.Attempt, e.RetryDelay)
+    case starriver.EventTaskFinished:
+        fmt.Printf("trace=%s task=%s status=%s elapsed=%s\n", e.TraceID, e.TaskID, e.TaskStatus, e.Duration)
+    }
+}))
+defer engine.Destroy()
+```
+
+- `SetEngineObserver` covers `Run` and `Schedule`. Pass `flow.SetObserver(fn)` to `NewDataContext` or `Rebuild` to override it for one run, including direct `pipeline.Run(dc)`. Use `flow.SetObserver(nil)` to opt out.
+- Each pipeline, task and attempt emits a start and finish event. Task duration includes condition checks, retries and backoff. Attempt duration includes the wait for execution capacity. Tasks skipped by the scheduler have zero attempts. `retry.scheduled` records the failed attempt and planned delay. Cancellation can prevent the next attempt. JSON durations use nanoseconds.
+- Match events by `SpanID` and follow `ParentSpanID` through loops and nested pipelines. Inside a component, `flow.TraceFromContext(dc.Context())` returns the current trace and a presence flag. The root `TraceID` defaults to the request ID and is preserved in observed checkpoints. A resumed run starts new spans and omits completed tasks.
+
+Callbacks run serially within a workflow. The root run waits for delivery before returning. Keep callbacks short and synchronize state shared across runs. Events omit task inputs and outputs. Redact sensitive error messages before exporting them.
 
 ## Write a component
 

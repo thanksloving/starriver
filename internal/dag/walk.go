@@ -1,11 +1,13 @@
 package dag
 
 import (
-	"context"
 	"errors"
+	"slices"
 	"sort"
+	"time"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/observe"
 )
 
 type outcome uint8
@@ -41,7 +43,10 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 		limit = len(g.vertices)
 	}
 	queue := newDispatcher(limit, callback)
-	w := walkState{Execution: run, deferred: make(map[string]bool), newFailures: make(map[string]bool)}
+	w := walkState{
+		Execution: run, span: observe.FromContext(dc.Context()),
+		deferred: make(map[string]bool), newFailures: make(map[string]bool),
+	}
 	finish := func(id string) {
 		for _, next := range outgoing[id] {
 			remaining[next.ID()]--
@@ -55,12 +60,12 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 			vertex := ready[0]
 			ready = ready[1:]
 			id := vertex.ID()
-			node, cancel := w.prepareNode(dc, vertex, incoming[id])
-			if node == nil {
+			task, readyToRun := w.prepareNode(dc, vertex, incoming[id])
+			if readyToRun {
+				queue.start(task)
+			} else {
 				finish(id)
-				continue
 			}
-			queue.start(dispatch{vertex: vertex, node: node, cancel: cancel, retries: run.Task(id).Retries, policy: w.configs[id].Retry})
 		}
 		if queue.active+queue.waiting == 0 {
 			break
@@ -71,7 +76,7 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 		if resp.Retryable && task.policy != nil && task.retries < task.policy.MaxRetries {
 			err := task.node.Err()
 			if err == nil {
-				queue.retry(task)
+				queue.retry(task, resp.Err)
 				continue
 			}
 			resp = Failure(err)
@@ -81,10 +86,11 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 		if resp.Status == starriver.TaskStatusBlocked {
 			resp.Retries = task.retries
 		}
-		w.complete(dc, id, resp)
+		final := w.complete(dc, id, resp)
 		if len(resp.Data) > 0 || wasBlocked {
 			dc.SetCurrentNodeData(id, resp.Data)
 		}
+		final.recordFinish(task.span)
 		finish(id)
 	}
 	return w.failures()
@@ -94,10 +100,11 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 // walk. Decisions that must survive a checkpoint live in Execution.
 type walkState struct {
 	*Execution
+	span                  *observe.Span
 	deferred, newFailures map[string]bool
 }
 
-func (w *walkState) complete(dc starriver.DataContext, id string, result Result) {
+func (w *walkState) complete(dc starriver.DataContext, id string, result Result) TaskState {
 	task := result.TaskState
 	if result.Infrastructure {
 		task.Status, task.Pass, task.Level = starriver.TaskStatusFailure, false, starriver.FailureLevelFatal
@@ -114,6 +121,7 @@ func (w *walkState) complete(dc starriver.DataContext, id string, result Result)
 			dc.Stop()
 		}
 	}
+	return task
 }
 
 func (w *walkState) failures() map[string]error {
@@ -139,8 +147,9 @@ func (w *walkState) handle(id string) {
 	w.Set(id, task)
 }
 
-// A nil node means the scheduler can propagate the outcome immediately.
-func (w *walkState) prepareNode(dc starriver.DataContext, v Vertex, edges []Edge) (*nodeDataContext, context.CancelFunc) {
+// Only a newly decided task emits events. Completed tasks restored from
+// a checkpoint and joins still waiting for a parent do not run again.
+func (w *walkState) prepareNode(dc starriver.DataContext, v Vertex, edges []Edge) (dispatch, bool) {
 	id := v.ID()
 	cfg, saved := w.configs[id], w.Task(id)
 	var kind NodeType
@@ -151,23 +160,42 @@ func (w *walkState) prepareNode(dc starriver.DataContext, v Vertex, edges []Edge
 		if saved.Pass && kind == NodeTypeAny {
 			w.handleNewFailures(dc, cfg, edges)
 		}
-		return nil, nil
+		return dispatch{}, false
+	}
+	// Report slow condition reads while they are in progress. A blocked
+	// predecessor can still defer this task, so wait for the decision in
+	// that case and retain the original timestamp.
+	var span *observe.Span
+	var started time.Time
+	if w.span != nil {
+		started = time.Now()
+		if !slices.ContainsFunc(edges, func(edge Edge) bool {
+			return w.Task(edge.Source().ID()).outcome() == pending
+		}) {
+			span = w.span.StartTask(id, saved.Status, started)
+		}
 	}
 	node, cancel := newNodeDataContext(dc, cfg.Timeout)
 	state, err := w.dependencies(node, kind, edges, &saved)
-	if err != nil {
+	if err == nil && state == pending {
 		cancel()
-		w.complete(dc, id, Failure(err))
-		return nil, nil
-	}
-	if state == passed && !cfg.SkipExecution {
 		w.Set(id, saved)
-		return node, cancel
+		return dispatch{}, false
+	}
+	if w.span != nil && span == nil {
+		span = w.span.StartTask(id, saved.Status, started)
+	}
+	if err == nil && state == passed && !cfg.SkipExecution {
+		w.Set(id, saved)
+		return dispatch{vertex: v, node: node, cancel: cancel, retries: saved.Retries, policy: cfg.Retry, span: span}, true
 	}
 	cancel()
-	if state != pending {
+	if err != nil {
+		saved = w.complete(dc, id, Failure(err))
+	} else {
 		saved = TaskState{Status: starriver.TaskStatusSkipped, Pass: state == passed}
+		w.Set(id, saved)
 	}
-	w.Set(id, saved)
-	return nil, nil
+	saved.recordFinish(span)
+	return dispatch{}, false
 }

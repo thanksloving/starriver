@@ -6,6 +6,7 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/observe"
 	"github.com/thanksloving/starriver/internal/util"
 )
 
@@ -20,6 +21,7 @@ type pipeline struct {
 	lock      sync.RWMutex
 	started   bool
 	execution *dag.Execution
+	traceID   string // Root trace restored from a checkpoint, if any.
 }
 
 func (p *pipeline) GetName() string {
@@ -124,7 +126,11 @@ func CheckContext(dc starriver.DataContext, target starriver.Pipeline) error {
 	return nil
 }
 
-func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
+func (p *pipeline) Run(dc starriver.DataContext) starriver.Result {
+	return p.run(dc, nil)
+}
+
+func (p *pipeline) run(dc starriver.DataContext, span *observe.Span) (result starriver.Result) {
 	if err := CheckContext(dc, p); err != nil {
 		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: err}
 	}
@@ -136,6 +142,16 @@ func (p *pipeline) Run(dc starriver.DataContext) (result starriver.Result) {
 	p.started = true
 	p.lock.Unlock()
 	defer dc.Release()
+	if span == nil && dc.Value(forwardedRunKey{}) == p {
+		span = observe.FromContext(dc.Context())
+	}
+	if span == nil {
+		span = StartObservation(dc, p, nil)
+		if span != nil {
+			defer func() { span.FinishPipeline(result) }()
+		}
+	}
+	span.Bind(dc)
 	defer func() {
 		p.lock.Lock()
 		defer p.lock.Unlock()

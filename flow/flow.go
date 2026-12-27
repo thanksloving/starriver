@@ -11,6 +11,7 @@ import (
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/builtin"
 	"github.com/thanksloving/starriver/internal/core"
+	"github.com/thanksloving/starriver/internal/observe"
 	"github.com/thanksloving/starriver/internal/util"
 	"github.com/thanksloving/starriver/registry"
 	_ "github.com/thanksloving/starriver/repository" // 注册系统内置的组件
@@ -25,6 +26,7 @@ type (
 		// Deprecated: use SetLogLevel instead.
 		DebugEnabled bool
 		EventHandler starriver.EventHandler
+		observer     starriver.Observer
 		cronClient   *cron.Cron
 	}
 
@@ -33,6 +35,11 @@ type (
 
 var (
 	NewDataContext = core.NewDataContext
+	// SetObserver enables events for a run and its nested workflows.
+	// Pass nil to disable an engine observer for this run.
+	SetObserver = core.SetObserver
+	// TraceFromContext returns the current pipeline or attempt identity.
+	TraceFromContext = observe.TraceFromContext
 	// SetChildEventHandler opts into events for nested pipelines.
 	SetChildEventHandler = core.SetChildEventHandler
 	// ErrCheckpoint identifies snapshot and restoration errors.
@@ -94,6 +101,12 @@ func SetEventHandler(eventHandler starriver.EventHandler) Option {
 	}
 }
 
+// SetEngineObserver supplies a default observer for Run and Schedule.
+// A data context configured with SetObserver takes precedence.
+func SetEngineObserver(observer starriver.Observer) Option {
+	return func(re *RiverEngine) { re.observer = observer }
+}
+
 func GetComponents() []*starriver.Component {
 	return registry.GetAllComponents()
 }
@@ -131,6 +144,10 @@ func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver
 	}
 	defer func() { core.NotifyEnd(re.EventHandler, dataContext, result.Status) }()
 	core.NotifyStart(re.EventHandler, dataContext, pipeline.GetStatus())
+	span := core.StartObservation(dataContext, pipeline, re.observer)
+	if span != nil {
+		defer func() { span.FinishPipeline(result) }()
+	}
 	select {
 	case re.Semaphore <- struct{}{}:
 		defer re.Semaphore.Release()
@@ -138,7 +155,7 @@ func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver
 		dataContext.Release()
 		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: dataContext.Err()}
 	}
-	return pipeline.Run(dataContext)
+	return core.RunObserved(dataContext, pipeline, span)
 }
 
 func (re *RiverEngine) Destroy() {

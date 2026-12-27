@@ -12,6 +12,7 @@ StarRiver は、有向非巡回グラフ（DAG）としてワークフローを�
 - 型付きパラメーターと出力を持つ独自コンポーネント
 - `Loop` による回数制限付き反復と `SubPipeline` による子ワークフロー
 - ブロックされたワークフローのスナップショット復元
+- タスクの再試行、所要時間の計測、子ワークフローを含む実行トレース
 
 循環参照を含むグラフは拒否されます。有限回の反復には `Loop` を、再利用可能な子グラフには `SubPipeline` を使用してください。
 
@@ -179,6 +180,32 @@ if result.Status == starriver.PipelineStatusBlocked {
 新しいチェックポイントはバージョン 2 です。既定の JSON コーデックは子のスナップショットを直接埋め込みます。バージョン 1 の読み込みにも対応しています。バージョン 2 を復元するワーカーは事前に更新してください。作成直後の空のストアからは復元できません。バージョン情報のない旧形式を扱う独自ストアは `HasLegacySnapshot() bool` を実装し、旧形式を読み込んだ場合だけ true を返してください。
 
 JSON 設定と既定のスナップショットで動的な数値は `json.Number` として読み込まれます。別のコーデックを使う場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` で作成したストアを `flow.SetSharedDataStore(store)` で指定します。独自ストアでは `NewChildStore() starriver.SharedDataStore` を実装して子専用のストアを作成できます。
+
+## 実行トレース
+
+オフラインのサンプルでは、イベントを 1 行ずつ JSON で出力できます。上の実行例でエンジンにコールバックを設定する場合は、`fmt`、`github.com/thanksloving/starriver`、その `flow` パッケージをインポートします。
+
+```sh
+go run ./sample -config sample/loop.yml -trace > events.jsonl
+```
+
+```go
+engine := flow.NewRiverEngine(flow.SetEngineObserver(func(e starriver.Event) {
+    switch e.Kind {
+    case starriver.EventRetryScheduled:
+        fmt.Printf("task=%s failed_attempt=%d retry_in=%s\n", e.TaskID, e.Attempt, e.RetryDelay)
+    case starriver.EventTaskFinished:
+        fmt.Printf("trace=%s task=%s status=%s elapsed=%s\n", e.TraceID, e.TaskID, e.TaskStatus, e.Duration)
+    }
+}))
+defer engine.Destroy()
+```
+
+- `SetEngineObserver` は `Run` と `Schedule` に適用されます。`NewDataContext` または `Rebuild` に `flow.SetObserver(fn)` を渡すと、その実行だけ設定を上書きできます。`pipeline.Run(dc)` を直接呼ぶ場合にも使えます。`flow.SetObserver(nil)` で無効にできます。
+- パイプライン、タスク、各試行の開始と終了を記録します。タスクの所要時間には条件判定、再試行、待機時間が含まれます。各試行の所要時間には実行枠の待機も含まれます。スケジューラが実行を省略したタスクの試行回数は 0 です。`retry.scheduled` は失敗した試行番号と次の試行までの予定待機時間を示します。キャンセルされた場合は次の試行を開始しません。JSON 内の所要時間と待機時間の単位はナノ秒です。
+- `SpanID` で開始と終了を対応付け、`ParentSpanID` でループや子パイプラインをたどれます。コンポーネント内では `flow.TraceFromContext(dc.Context())` がトレース情報とその有無を返します。ルートの `TraceID` は既定で元のリクエスト ID と同じになり、記録中はチェックポイントに保存されます。再開時は新しいスパンを作成し、完了済みのタスクは記録しません。
+
+同じ実行内ではコールバックを一つずつ呼び出し、すべてのイベントを届けてからルートの実行が終了します。処理は短く保ち、複数の実行で状態を共有するときは同期してください。イベントにタスクの入出力は含まれません。外部に送る前に、エラーメッセージ内の機密情報をマスクしてください。
 
 ## コンポーネントの作成
 

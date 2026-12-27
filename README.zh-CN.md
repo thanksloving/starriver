@@ -188,6 +188,32 @@ if result.Status == starriver.PipelineStatusBlocked {
 
 JSON 配置和默认快照中的动态数字会解码为 `json.Number`。可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 创建存储，通过 `flow.SetSharedDataStore(store)` 注入。自定义存储可实现 `NewChildStore() starriver.SharedDataStore` 为子流程创建独立存储。
 
+## 执行追踪
+
+运行离线示例可将事件按行写成 JSON。也可以在上面的运行示例中为引擎配置回调。以下 Go 代码使用 `fmt`、`github.com/thanksloving/starriver` 和它的 `flow` 包。
+
+```sh
+go run ./sample -config sample/loop.yml -trace > events.jsonl
+```
+
+```go
+engine := flow.NewRiverEngine(flow.SetEngineObserver(func(e starriver.Event) {
+    switch e.Kind {
+    case starriver.EventRetryScheduled:
+        fmt.Printf("task=%s failed_attempt=%d retry_in=%s\n", e.TaskID, e.Attempt, e.RetryDelay)
+    case starriver.EventTaskFinished:
+        fmt.Printf("trace=%s task=%s status=%s elapsed=%s\n", e.TraceID, e.TaskID, e.TaskStatus, e.Duration)
+    }
+}))
+defer engine.Destroy()
+```
+
+- `SetEngineObserver` 同时适用于 `Run` 和 `Schedule`。给 `NewDataContext` 或 `Rebuild` 传入 `flow.SetObserver(fn)` 可以单独指定本次运行的回调，直接调用 `p.Run(dc)` 时也生效。传入 `flow.SetObserver(nil)` 可关闭本次观察。
+- 流程、任务和每次尝试都有开始与结束事件。任务耗时包含条件检查、重试及退避等待。单次尝试的耗时包含等待执行额度的时间。调度器直接跳过的任务尝试次数为 0。`retry.scheduled` 记录失败的尝试编号和计划等待时间，等待期间取消后不会再执行下一次尝试。JSON 中的耗时和等待时间以纳秒为单位。
+- 用 `SpanID` 配对开始与结束事件，用 `ParentSpanID` 关联循环和子流程。组件内可用 `flow.TraceFromContext(dc.Context())` 获取当前链路信息及其是否存在。根流程的 `TraceID` 默认使用原始请求 ID，开启观察时会保存到检查点。恢复时会分配新的 `SpanID`，已完成的任务不会重复上报。
+
+同一次运行内的回调串行执行，根流程会等事件交付完成再返回。请尽快完成回调。跨运行共享状态时需自行同步。事件不含任务输入和输出，导出前请对错误消息中的敏感信息脱敏。
+
 ## 自定义组件
 
 引擎在构建时复制配置，每次调用组件都会单独复制字面量中的 map 和切片。从共享存储读取的值、运行时句柄和带私有字段的 Go 对象仍可能共享，修改这些值时需要同步访问。

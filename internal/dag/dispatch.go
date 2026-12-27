@@ -5,27 +5,37 @@ import (
 	"time"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/observe"
 )
 
 // Only the scheduler updates dependency counts and outcomes. Workers receive
 // a fully prepared node context and send back one result.
 type dispatch struct {
 	vertex  Vertex
+	span    *observe.Span
 	node    *nodeDataContext
 	cancel  context.CancelFunc
 	retries int
 	policy  *starriver.RetryPolicy
 }
 
-func (task dispatch) run(callback WalkFunc) Result {
-	if task.policy == nil {
-		defer task.cancel()
-		return callback(task.node, task.vertex)
+func (task dispatch) run(callback WalkFunc) (result Result) {
+	attempt, cancel := task.node, task.cancel
+	if task.policy != nil {
+		attempt, cancel = task.node.newAttempt(task.policy.AttemptTimeout)
+		attempt.retries = task.retries
 	}
-	attempt, cancel := task.node.newAttempt(task.policy.AttemptTimeout)
+	span := task.span.StartAttempt(attempt, attempt.Attempt())
+	if span != nil {
+		defer func() { result.recordFinish(span) }()
+	}
 	defer cancel()
-	attempt.retries = task.retries
 	return callback(attempt, task.vertex)
+}
+
+// Project an attempt or final task decision into immutable event fields.
+func (state TaskState) recordFinish(span *observe.Span) {
+	span.FinishTask(state.Status, state.Pass, state.Err)
 }
 
 type taskResult struct {
@@ -56,11 +66,13 @@ func (q *dispatcher) start(task dispatch) {
 	}()
 }
 
-func (q *dispatcher) retry(task dispatch) {
+func (q *dispatcher) retry(task dispatch, err error) {
 	q.waiting++
-	task.retries++
+	number := task.retries + 1
+	delay := task.policy.Delay(number)
+	task.span.Retry(number, delay, err)
 	go func() {
-		if delay := task.policy.Delay(task.retries); delay > 0 {
+		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
@@ -85,6 +97,12 @@ func (q *dispatcher) next() taskResult {
 		select {
 		case task := <-ready:
 			q.waiting--
+			// Cancellation and the handoff can both win the sender's select.
+			// Charge only retries that have actually been dispatched.
+			if err := task.node.Err(); err != nil {
+				return taskResult{task: task, response: Failure(err)}
+			}
+			task.retries++
 			q.start(task)
 		case result := <-q.results:
 			if result.expiredInQueue {
