@@ -4,6 +4,21 @@
 
 StarRiver（星河）是一个基于有向无环图（DAG）的 Go 流程编排 SDK。通过 YAML、JSON 或 Go 配置组合内置组件和自定义组件，按依赖关系并发执行。
 
+## 离线查看执行图
+
+[城市摘要示例](sample/parallel.yml) 先按条件分支，用两个并发任务生成四张城市卡片，再汇总结果。用浏览器打开 `run.html`，可以查看依赖、状态、耗时和尝试记录。选择 `render_cards` 即可进入每一次迭代的子流程。
+
+```sh
+go run ./sample -config sample/parallel.yml -plan -html plan.html
+go run ./sample -config sample/parallel.yml -history .runs -run-id digest-1 -html run.html
+go run ./sample -history .runs -list
+go run ./sample -history .runs -run-id digest-1 -view -html replay.html
+```
+
+![城市摘要执行图，包含四次循环和一条已跳过的分支](docs/explorer.png)
+
+`-plan` 只预览流程定义，不调用组件。`-view` 直接从历史记录生成报告，无需读取 YAML 或再次执行。每次新运行都要使用新的 ID。报告包含任务名、依赖、状态和耗时，会排除输入输出、条件值、请求 ID 和错误原文。
+
 ## 基本概念
 * 流程（Pipeline）：即整个流程，由一个又一个的任务根据依赖关系组合而成。
 * 任务（Task）：每个流程中的一个节点，执行某个业务逻辑。可能有直接输出也可能没有输出。结果可以放置到工作台上，供其他任意任务使用。
@@ -165,7 +180,8 @@ pipeline:
 ```
 
 - 两者都接受 `PipelineConf` 和可选的 `InputData`。即使输入列表为空，静态子图也会在构建时校验。每次迭代复用执行计划，单独创建执行器和工作台。子流程最多嵌套 32 层。`SubPipeline` 将子流程声明的输出放入 `Result`。
-- `Loop` 接受数组或切片 `Items`，按输入顺序串行运行，输出 `Results`。键名默认为 `loop_item` 和从零开始的 `loop_index`，可用 `ItemKey`、`IndexKey` 修改。`MaxLoop` 为 0 时遍历全部，正数限制次数。
+- `Loop` 接受数组或切片 `Items`，默认串行运行，按输入顺序输出 `Results`。键名默认为 `loop_item` 和从零开始的 `loop_index`，可用 `ItemKey`、`IndexKey` 修改。`MaxLoop` 为 0 时遍历全部，正数限制次数。
+- 在 `Loop` 的 `config.params` 中加入 `{name: Parallelism, type: literal, literal: 4}`，最多可同时处理四项。该值须为正整数，父流程的并发上限仍然生效。遇到需要中断的错误会取消同批迭代。并行执行中，部分项阻塞时其他项仍可完成，恢复后只重新执行阻塞项。请保持输入顺序，并用支持并行检查点的执行器恢复。
 - `BreakOnError` 默认开启。关闭后，业务失败项在结果中占一个 `nil` 位置。即便配置了 `always_pass: true`，子流程构建、检查点保存或恢复失败也会终止流程。可用 `errors.Is` 配合 `flow.ErrChildSetup` 或 `flow.ErrCheckpoint` 区分这两类错误。子流程阻塞时，父流程保存当前子流程和已完成的结果。保持流程定义和输入列表顺序不变，恢复后从当前项继续。
 - 子流程继承父级取消信号、日志和内置存储的编解码器。在工作台上使用 `flow.SetChildEventHandler(handler)` 可接收子流程事件。
 
@@ -187,6 +203,24 @@ if result.Status == starriver.PipelineStatusBlocked {
 新版写入 v2 检查点，默认 JSON 编解码器直接嵌入子流程快照。新版仍可读取 v1，负责恢复 v2 快照的工作进程需要先升级。刚创建的空存储无法恢复流程。自定义存储若需读取没有版本元数据的旧快照，应实现 `HasLegacySnapshot() bool`，仅在已加载旧快照时返回 true。
 
 JSON 配置和默认快照中的动态数字会解码为 `json.Number`。可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 创建存储，通过 `flow.SetSharedDataStore(store)` 注入。自定义存储可实现 `NewChildStore() starriver.SharedDataStore` 为子流程创建独立存储。
+
+## 执行历史与进程恢复
+
+引入 `github.com/thanksloving/starriver` 下的 `history` 和 `visualize` 包。下面的 `ctx` 是调用方上下文，`inputs` 是 `map[string]any`，`w` 是写入报告的 `io.Writer`。
+
+```go
+store, err := history.Open(".runs")
+if err != nil { panic(err) }
+result := store.Run(ctx, "order-42", *conf, inputs)
+if result.Error != nil { panic(result.Error) }
+record, err := store.Get("order-42")
+if err != nil { panic(err) }
+if err := visualize.WriteHTML(w, *conf, record.Events); err != nil { panic(err) }
+```
+
+- `store.List()` 按最近更新时间倒序返回摘要。`Get` 可查看历次运行和恢复、事件、任务状态及最终输出。`Run` 使用运行 ID 设置请求标识，采用内置 JSON 存储。
+- 对于阻塞或中断的执行，重新打开目录，使用相同定义调用 `store.Resume(ctx, "order-42", *conf, overrides)`。命令行使用 `-config`、`-history`、`-run-id` 和 `-resume`。进程意外退出时记录保留 `running` 状态，恢复时上一段执行会标为 `interrupted`。文件锁可阻止同一个 ID 被同时执行。
+- 引擎按任务保存进度，包括子流程中的任务。重启后会保留重试次数及退避截止时间。中断时正在执行的尝试可能重放，外部操作应保持幂等。数据需可序列化为 JSON。检查点包含输入、输出或错误详情，请使用支持文件锁和原子重命名的私有本地目录。同步保存检查点会增加磁盘开销。
 
 ## 执行追踪
 
@@ -213,6 +247,21 @@ defer engine.Destroy()
 - 用 `SpanID` 配对开始与结束事件，用 `ParentSpanID` 关联循环和子流程。组件内可用 `flow.TraceFromContext(dc.Context())` 获取当前链路信息及其是否存在。根流程的 `TraceID` 默认使用原始请求 ID，开启观察时会保存到检查点。恢复时会分配新的 `SpanID`，已完成的任务不会重复上报。
 
 同一次运行内的回调串行执行，根流程会等事件交付完成再返回。请尽快完成回调。跨运行共享状态时需自行同步。事件不含任务输入和输出，导出前请对错误消息中的敏感信息脱敏。
+
+## OpenTelemetry
+
+请使用同一版本的引擎和适配器。在仓库根目录执行 `go work init . ./contrib/otel`，已有工作区则把两个模块加入其中。适配器需要单独执行 `go -C contrib/otel test ./...`。
+
+通过独立可选模块 [`github.com/thanksloving/starriver/contrib/otel`](contrib/otel) 接入。传入应用现有的追踪和指标提供器，传 `nil` 时使用相应的全局提供器。核心引擎不依赖 OpenTelemetry。
+
+```go
+adapter, err := otel.New(tracerProvider, meterProvider)
+if err != nil { panic(err) }
+dc := flow.NewDataContext(ctx, pipeline, nil, flow.SetTracer(adapter.Start))
+result := pipeline.Run(dc)
+```
+
+组件调用下游服务时使用 `dc.Context()`。流程、任务和每次尝试的 span 会继承传入的追踪上下文。`starriver.duration` 按秒记录耗时，`starriver.retries` 统计已安排的重试。适配器仅导出错误分类，省略错误原文。`store.Run` 和 `store.Resume` 也接受同一个 `flow.SetTracer` 选项。
 
 ## 自定义组件
 

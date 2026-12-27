@@ -10,9 +10,9 @@ StarRiver は、有向非巡回グラフ（DAG）としてワークフローを�
 - 条件付きエッジ、`@any` による合流、`@not` によるフォールバック
 - パイプラインごとの並行数、タスクタイムアウト、キャンセル、スナップショット
 - 型付きパラメーターと出力を持つ独自コンポーネント
-- `Loop` による回数制限付き反復と `SubPipeline` による子ワークフロー
-- ブロックされたワークフローのスナップショット復元
-- タスクの再試行、所要時間の計測、子ワークフローを含む実行トレース
+- `Loop` による逐次・並列処理と `SubPipeline` による子ワークフロー
+- ローカルの実行履歴、チェックポイント、プロセス再起動後の復旧
+- タスクの再試行、任意で導入できる OpenTelemetry 連携、オフラインの DAG レポート
 
 循環参照を含むグラフは拒否されます。有限回の反復には `Loop` を、再利用可能な子グラフには `SubPipeline` を使用してください。
 
@@ -27,6 +27,21 @@ go run ./sample -config sample/loop.yml
 ```
 
 ループのサンプルは外部サービスを使いません。既定の `sample/demo.yml` は ChatGPT 互換 API を呼び出すため、有効なトークンが必要です。
+
+## オフラインで実行結果を見る
+
+[Daily digest](sample/parallel.yml) は条件分岐後、2 ワーカーで 4 枚のカードを作り、結果を集約します。ブラウザで `run.html` を開くと、依存関係、所要時間、試行履歴を確認できます。`render_cards` を選ぶと、反復ごとの子フローに移動できます。
+
+```sh
+go run ./sample -config sample/parallel.yml -plan -html plan.html
+go run ./sample -config sample/parallel.yml -history .runs -run-id digest-1 -html run.html
+go run ./sample -history .runs -list
+go run ./sample -history .runs -run-id digest-1 -view -html replay.html
+```
+
+![Daily digest の実行グラフ。4 回の反復とスキップされた分岐を表示](docs/explorer.png)
+
+`-plan` はコンポーネントを実行せず、定義をプレビューします。`-view` は履歴だけからレポートを生成します。新しく実行するときは未使用の ID を指定します。レポートにはタスク名、依存関係、状態、所要時間が表示されます。入出力、条件値、リクエスト ID、エラー本文は含まれません。
 
 ## ワークフローの実行
 
@@ -146,7 +161,9 @@ config:
 
 ## ループと子ワークフロー
 
-`Loop` は各項目について子パイプラインを順番に実行します。スライスまたは配列を `Items` に渡すと、順序を維持した `Results` を返します。現在の値は `loop_item`、0 始まりの位置は `loop_index` です。名前は `ItemKey` と `IndexKey` で変更できます。`MaxLoop` は実行回数を制限し、0 の場合は追加制限なしです。`BreakOnError` は既定で有効です。無効にすると失敗した項目は `nil` として結果に残ります。
+`Loop` は既定では各項目の子パイプラインを順番に実行します。スライスまたは配列を `Items` に渡すと、順序を維持した `Results` を返します。現在の値は `loop_item`、0 始まりの位置は `loop_index` です。名前は `ItemKey` と `IndexKey` で変更できます。`MaxLoop` は実行回数を制限し、0 の場合は追加制限なしです。`BreakOnError` は既定で有効です。無効にすると失敗した項目は `nil` として結果に残ります。
+
+`Loop` の `config.params` に `{name: Parallelism, type: literal, literal: 4}` を加えると、最大 4 項目を並列に処理します。正の整数を指定してください。親の並行数の上限も適用され、結果は入力順です。処理を中断するエラーが起きると、他の反復もキャンセルされます。並列実行中に一部がブロックされても他の項目は完了できます。再開時にはブロックされた項目だけを再実行します。入力順を維持し、並列チェックポイントに対応したワーカーで復元してください。
 
 `SubPipeline` は子パイプラインの結果を `Result` に格納します。どちらも `PipelineConf` と任意の `InputData` を受け取ります。静的な子定義はループが空でも構築時に検証されます。各反復では実行計画を再利用し、実行インスタンスとストアを新しく作成します。ネストの上限は 32 階層です。
 
@@ -181,6 +198,24 @@ if result.Status == starriver.PipelineStatusBlocked {
 
 JSON 設定と既定のスナップショットで動的な数値は `json.Number` として読み込まれます。別のコーデックを使う場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` で作成したストアを `flow.SetSharedDataStore(store)` で指定します。独自ストアでは `NewChildStore() starriver.SharedDataStore` を実装して子専用のストアを作成できます。
 
+## 実行履歴と再起動後の復旧
+
+`github.com/thanksloving/starriver` 配下の `history` と `visualize` パッケージを使います。`ctx` は呼び出し元のコンテキスト、`inputs` は `map[string]any`、`w` はレポートの出力先となる `io.Writer` です。
+
+```go
+store, err := history.Open(".runs")
+if err != nil { panic(err) }
+result := store.Run(ctx, "order-42", *conf, inputs)
+if result.Error != nil { panic(result.Error) }
+record, err := store.Get("order-42")
+if err != nil { panic(err) }
+if err := visualize.WriteHTML(w, *conf, record.Events); err != nil { panic(err) }
+```
+
+- `store.List()` は更新日時の降順で一覧を返します。`Get` で各セッション、イベント、タスクの状態、最終出力を確認できます。`Run` がリクエスト ID を設定し、組み込みの JSON ストアを使います。
+- ブロック中または中断した実行は、同じディレクトリを開き、同じ定義で `store.Resume(ctx, "order-42", *conf, overrides)` を呼び出して再開します。CLI では `-config`、`-history`、`-run-id`、`-resume` を指定します。プロセスが途中で終了すると状態は `running` のまま残り、再開時に前のセッションが `interrupted` になります。ファイルロックにより同時書き込みを防ぎます。
+- 子タスクを含め、タスク単位で進捗を保存します。再試行の回数と待機期限は再起動後も維持されます。中断時に処理中だった試行は再実行される場合があります。外部操作は冪等にし、データは JSON に変換できる形式にしてください。入出力やエラーの詳細が保存されるため、ファイルロックとアトミックなリネームをサポートする非公開のローカルディレクトリを使います。保存時には同期 I/O が発生します。
+
 ## 実行トレース
 
 オフラインのサンプルでは、イベントを 1 行ずつ JSON で出力できます。上の実行例でエンジンにコールバックを設定する場合は、`fmt`、`github.com/thanksloving/starriver`、その `flow` パッケージをインポートします。
@@ -206,6 +241,21 @@ defer engine.Destroy()
 - `SpanID` で開始と終了を対応付け、`ParentSpanID` でループや子パイプラインをたどれます。コンポーネント内では `flow.TraceFromContext(dc.Context())` がトレース情報とその有無を返します。ルートの `TraceID` は既定で元のリクエスト ID と同じになり、記録中はチェックポイントに保存されます。再開時は新しいスパンを作成し、完了済みのタスクは記録しません。
 
 同じ実行内ではコールバックを一つずつ呼び出し、すべてのイベントを届けてからルートの実行が終了します。処理は短く保ち、複数の実行で状態を共有するときは同期してください。イベントにタスクの入出力は含まれません。外部に送る前に、エラーメッセージ内の機密情報をマスクしてください。
+
+## OpenTelemetry
+
+エンジンとアダプターは同じリビジョンを使います。リポジトリのルートで `go work init . ./contrib/otel` を実行するか、既存のワークスペースに両モジュールを追加してください。アダプターのテストは `go -C contrib/otel test ./...` で別途実行します。
+
+任意の追加モジュール [`github.com/thanksloving/starriver/contrib/otel`](contrib/otel) をインポートします。アプリケーションのトレーサーとメーターのプロバイダーを渡します。`nil` なら対応するグローバルプロバイダーを使用します。コアは OpenTelemetry に依存しません。
+
+```go
+adapter, err := otel.New(tracerProvider, meterProvider)
+if err != nil { panic(err) }
+dc := flow.NewDataContext(ctx, pipeline, nil, flow.SetTracer(adapter.Start))
+result := pipeline.Run(dc)
+```
+
+下流へのリクエストには `dc.Context()` を使います。パイプライン、タスク、試行のスパンは呼び出し元のコンテキストを継承します。`starriver.duration` は秒単位の所要時間、`starriver.retries` は再試行の予約回数です。エラー本文を記録せずに原因を分類します。`store.Run` と `store.Resume` にも同じ `flow.SetTracer` を渡せます。
 
 ## コンポーネントの作成
 

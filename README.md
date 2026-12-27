@@ -10,9 +10,9 @@ StarRiver is a Go SDK for building and running workflows as directed acyclic gra
 - Conditional edges, `@any` joins, and `@not` fallback nodes
 - Per-pipeline concurrency limits, task timeouts, cancellation, and snapshots
 - Custom components with typed parameters and outputs
-- Bounded iteration with `Loop` and nested workflows with `SubPipeline`
-- Snapshot-based resume for blocked workflows
-- Task retries, execution timing and traces across child workflows
+- Ordered serial or parallel iteration with `Loop` and nested workflows with `SubPipeline`
+- Local execution history, checkpoints and recovery after process restarts
+- Task retries, optional OpenTelemetry tracing and metrics, and offline DAG reports
 
 Cycles are rejected. Use `Loop` for finite iteration and `SubPipeline` for a reusable nested DAG.
 
@@ -27,6 +27,21 @@ go run ./sample -config sample/loop.yml
 ```
 
 The loop example is offline. The default `sample/demo.yml` calls an external ChatGPT-compatible API and needs a valid token.
+
+## Explore a run offline
+
+[Daily digest](sample/parallel.yml) fans out into conditional branches, renders four cards with two workers and joins the results. Open `run.html` in a browser to inspect dependencies, timings and attempts. Select `render_cards` to drill into each iteration.
+
+```sh
+go run ./sample -config sample/parallel.yml -plan -html plan.html
+go run ./sample -config sample/parallel.yml -history .runs -run-id digest-1 -html run.html
+go run ./sample -history .runs -list
+go run ./sample -history .runs -run-id digest-1 -view -html replay.html
+```
+
+![Interactive graph of Daily digest with four loop iterations and one skipped branch](docs/explorer.png)
+
+`-plan` previews the definition without invoking components. `-view` rebuilds the report from history without rerunning tasks or reading the YAML file. Use a fresh run ID for each new execution. Reports include task names, dependency links, statuses and durations. They omit inputs, outputs, condition values, request IDs and error text.
 
 ## Run a workflow
 
@@ -147,7 +162,9 @@ Use `starriver.Attempt(dc)` inside a component to read the one-based attempt num
 
 ## Loops and nested workflows
 
-`Loop` runs a child pipeline once per item in order. It accepts any slice or array, returns an ordered `Results` list, and exposes the current value as `loop_item` and its zero-based position as `loop_index`. `ItemKey` and `IndexKey` change those names. `MaxLoop` limits the number of iterations, with zero meaning no additional limit. `BreakOnError` defaults to true. When false, a failed iteration occupies a `nil` result slot.
+`Loop` runs a child pipeline once per item, serially by default. It accepts any slice or array, returns an ordered `Results` list, and exposes the current value as `loop_item` and its zero-based position as `loop_index`. `ItemKey` and `IndexKey` change those names. `MaxLoop` limits the number of iterations, with zero meaning no additional limit. `BreakOnError` defaults to true. When false, a failed iteration occupies a `nil` result slot.
+
+Add `{name: Parallelism, type: literal, literal: 4}` to the Loop's `config.params` to run up to four iterations concurrently. The value must be a positive integer. Parent concurrency limits still apply. Results keep input order regardless of completion order. On the first unsuppressed error the loop cancels sibling iterations. With parallel execution, other items can finish while one is blocked. Resume restores only blocked items. Keep the same item order and use a worker that supports parallel checkpoints.
 
 `SubPipeline` runs a child workflow and returns its declared output under `Result`. Both components accept `PipelineConf` and optional `InputData`. StarRiver validates static child definitions at build time, even for empty loops. Each iteration reuses the plan with fresh executors and a separate store. Nesting is limited to 32 levels.
 
@@ -182,6 +199,24 @@ New checkpoints use version 2. The default JSON codec embeds nested snapshots di
 
 JSON configuration and the default snapshot codec preserve dynamic numbers as `json.Number`. Use `flow.NewSharedDataStore(flow.WithCodec(codec))` with `flow.SetSharedDataStore(store)` for another codec. Custom stores may implement `NewChildStore() starriver.SharedDataStore` to supply isolated child stores.
 
+## Durable execution
+
+Use the `history` and `visualize` packages under `github.com/thanksloving/starriver`. Here `ctx` is the caller context, `inputs` is a `map[string]any`, and `w` is an `io.Writer` for the report.
+
+```go
+store, err := history.Open(".runs")
+if err != nil { panic(err) }
+result := store.Run(ctx, "order-42", *conf, inputs)
+if result.Error != nil { panic(result.Error) }
+record, err := store.Get("order-42")
+if err != nil { panic(err) }
+if err := visualize.WriteHTML(w, *conf, record.Events); err != nil { panic(err) }
+```
+
+- `store.List()` returns summaries, most recently updated first. `Get` includes sessions, events, task states and final outputs. `Run` owns the request ID and uses the built-in JSON store.
+- To recover a blocked or interrupted run, reopen the directory and call `store.Resume(ctx, "order-42", *conf, overrides)` with the same definition. The CLI equivalent uses `-config`, `-history`, `-run-id` and `-resume`. A crashed process leaves a `running` entry. The next session marks the earlier one `interrupted`. A lock rejects simultaneous writers.
+- Progress is saved at task boundaries, including nested tasks. Retry counts and pending backoff deadlines survive a restart. An interrupted attempt may run again. Use idempotent side effects and JSON-serializable data. Use a private local directory with file locking and atomic rename. Files can contain inputs, outputs and error details. Synchronous checkpoint writes add I/O.
+
 ## Execution traces
 
 Run the offline example to write one JSON event per line, or attach an observer to the engine in the example above. The Go snippet uses `fmt`, `github.com/thanksloving/starriver` and its `flow` package.
@@ -207,6 +242,21 @@ defer engine.Destroy()
 - Match events by `SpanID` and follow `ParentSpanID` through loops and nested pipelines. Inside a component, `flow.TraceFromContext(dc.Context())` returns the current trace and a presence flag. The root `TraceID` defaults to the request ID and is preserved in observed checkpoints. A resumed run starts new spans and omits completed tasks.
 
 Callbacks run serially within a workflow. The root run waits for delivery before returning. Keep callbacks short and synchronize state shared across runs. Events omit task inputs and outputs. Redact sensitive error messages before exporting them.
+
+## OpenTelemetry
+
+Use the engine and adapter from the same checkout. For local development, run `go work init . ./contrib/otel` in the repository root, or add the modules to your existing workspace. Test the adapter separately with `go -C contrib/otel test ./...`.
+
+Import the optional [`github.com/thanksloving/starriver/contrib/otel`](contrib/otel) module. Supply your application's tracer and meter providers, or pass `nil` to use the corresponding global provider. The core engine has no OpenTelemetry dependency.
+
+```go
+adapter, err := otel.New(tracerProvider, meterProvider)
+if err != nil { panic(err) }
+dc := flow.NewDataContext(ctx, pipeline, nil, flow.SetTracer(adapter.Start))
+result := pipeline.Run(dc)
+```
+
+Use `dc.Context()` for downstream requests. Pipeline, task and attempt spans inherit the incoming context. The adapter records `starriver.duration` in seconds and counts scheduled retries in `starriver.retries`. It classifies failures without recording raw error text. Pass the same `flow.SetTracer` option to `store.Run` or `store.Resume` to trace durable workflows.
 
 ## Write a component
 
