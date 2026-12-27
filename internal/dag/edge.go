@@ -8,8 +8,6 @@ import (
 	"reflect"
 	"strconv"
 
-	"github.com/spf13/cast"
-
 	"github.com/thanksloving/starriver"
 )
 
@@ -25,7 +23,7 @@ type (
 	}
 
 	IsConditionalEdge interface {
-		Match(ctx starriver.DataContext) bool
+		Match(ctx starriver.DataContext) (bool, error)
 	}
 
 	// basicEdge is a basic implementation of Edge that has the source and
@@ -98,92 +96,92 @@ func (c *conditionEdge) WithProperties(properties map[string]interface{}) Edge {
 	return c
 }
 
-func (c *conditionEdge) Match(dc starriver.DataContext) bool {
+func (c *conditionEdge) Match(dc starriver.DataContext) (bool, error) {
 	val, ok := dc.Get(c.key)
 	if !ok {
-		dc.Errorf("condition eval fail, key=%v not exist", c.key)
-		return false
+		return false, nil
 	}
 	switch c.operator {
-	case starriver.ConditionEQ:
-		return conditionEqual(val, c.value)
-	case starriver.ConditionNE:
-		return !conditionEqual(val, c.value)
+	case starriver.ConditionEQ, starriver.ConditionNE:
+		equal, err := conditionEqual(val, c.value)
+		return equal == (c.operator == starriver.ConditionEQ), err
 	case starriver.ConditionIn:
 		s := reflect.ValueOf(c.value)
 		if s.Kind() != reflect.Slice {
-			return false
+			return false, fmt.Errorf("in requires a list")
 		}
 		for i := 0; i < s.Len(); i++ {
-			if conditionEqual(val, s.Index(i).Interface()) {
-				return true
+			equal, err := conditionEqual(val, s.Index(i).Interface())
+			if equal || err != nil {
+				return equal, err
 			}
 		}
-		return false
-	case starriver.ConditionGT, starriver.ConditionLT, starriver.ConditionGE, starriver.ConditionLE:
-		result, err := compareNumberValue(val, c.value, c.operator)
-		if err != nil {
-			dc.Errorf("condition eval error, source=%v, target=%v, cause:%v", val, c.value, err)
-			return false
-		}
-		return result
+		return false, nil
+	default:
+		return compareNumberValue(val, c.value, c.operator)
 	}
-	return false
 }
 
-func conditionEqual(a, b any) bool {
-	if reflect.DeepEqual(a, b) {
-		return true
+func conditionEqual(a, b any) (bool, error) {
+	x, err := number(a, false)
+	if err != nil {
+		return false, err
 	}
-	x, y := number(a), number(b)
-	return x != nil && y != nil && x.Cmp(y) == 0
+	y, err := number(b, false)
+	if err != nil {
+		return false, err
+	}
+	if x != nil && y != nil {
+		return x.Cmp(y) == 0, nil
+	}
+	return reflect.DeepEqual(a, b), nil
 }
 
-// Compare YAML ints, JSON floats and typed task outputs without rounding
-// large integers to float64. Strings and booleans stay distinct for equality.
-func number(value any) *big.Float {
-	if n, ok := value.(json.Number); ok {
-		if i, err := n.Int64(); err == nil {
-			return new(big.Float).SetInt64(i)
-		}
-		if u, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
-			return new(big.Float).SetUint64(u)
-		}
-		if f, err := n.Float64(); err == nil {
-			return big.NewFloat(f)
-		}
-		return nil
-	}
+// Compare decimal tokens directly, including exponents and integers outside
+// uint64. Go floats use their shortest round-tripping decimal representation.
+func number(value any, ordered bool) (*big.Rat, error) {
+	var token string
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return new(big.Float).SetInt64(v.Int())
+		return new(big.Rat).SetInt64(v.Int()), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return new(big.Float).SetUint64(v.Uint())
+		return new(big.Rat).SetUint64(v.Uint()), nil
 	case reflect.Float32, reflect.Float64:
-		if !math.IsNaN(v.Float()) {
-			return big.NewFloat(v.Float())
+		if math.IsNaN(v.Float()) || math.IsInf(v.Float(), 0) {
+			return nil, fmt.Errorf("non-finite number")
 		}
+		token = strconv.FormatFloat(v.Float(), 'g', -1, v.Type().Bits())
+	case reflect.String:
+		_, numeric := value.(json.Number)
+		if !numeric && !ordered {
+			return nil, nil
+		}
+		token = v.String()
+		if !json.Valid([]byte(token)) || len(token) == 0 || (token[0] != '-' && (token[0] < '0' || token[0] > '9')) {
+			return nil, fmt.Errorf("invalid number %q", token)
+		}
+	default:
+		if !ordered {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("expected number, got %T", value)
 	}
-	return nil
+	n, ok := new(big.Rat).SetString(token)
+	if !ok {
+		return nil, fmt.Errorf("invalid number %q", token)
+	}
+	return n, nil
 }
 
-func compareNumberValue(source, target interface{}, operator starriver.ConditionOperator) (bool, error) {
-	s, t := number(source), number(target)
-	if s == nil || t == nil {
-		// Retain numeric string support for ordered comparisons.
-		a, err := cast.ToFloat64E(source)
-		if err != nil {
-			return false, err
-		}
-		b, err := cast.ToFloat64E(target)
-		if err != nil {
-			return false, err
-		}
-		s, t = number(a), number(b)
-		if s == nil || t == nil {
-			return false, fmt.Errorf("invalid numeric comparison")
-		}
+func compareNumberValue(source, target any, operator starriver.ConditionOperator) (bool, error) {
+	s, err := number(source, true)
+	if err != nil {
+		return false, err
+	}
+	t, err := number(target, true)
+	if err != nil {
+		return false, err
 	}
 	cmp := s.Cmp(t)
 	switch operator {

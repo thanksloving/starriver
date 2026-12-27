@@ -37,6 +37,8 @@ var (
 	SetChildEventHandler = core.SetChildEventHandler
 	// ErrCheckpoint identifies snapshot and restoration errors.
 	ErrCheckpoint = core.ErrCheckpoint
+	// ErrChildSetup identifies failures constructing a nested workflow.
+	ErrChildSetup = core.ErrChildSetup
 	SetRequestID  = core.SetRequestID
 	// NewSharedDataStore creates a memory store with an optional snapshot codec.
 	NewSharedDataStore = builtin.NewSharedDataStore
@@ -104,6 +106,7 @@ func (re *RiverEngine) CronRun(spec string, pipelineConf starriver.PipelineConf,
 
 // Schedule registers a six-field cron expression and reports registration errors.
 func (re *RiverEngine) Schedule(spec string, pipelineConf starriver.PipelineConf, data map[string]any) error {
+	pipelineConf = util.CloneConfig(pipelineConf)
 	entryID, err := re.cronClient.AddFunc(spec, func() {
 		pipeline, err := NewPipeline(pipelineConf)
 		if err != nil {
@@ -126,24 +129,8 @@ func (re *RiverEngine) Run(dataContext starriver.DataContext, pipeline starriver
 	if err := core.CheckContext(dataContext, pipeline); err != nil {
 		return starriver.Result{Status: starriver.PipelineStatusFailure, Error: err}
 	}
-	defer func() {
-		if re.EventHandler != nil {
-			switch result.Status {
-			case starriver.PipelineStatusBlocked:
-				re.EventHandler.OnBlocked(dataContext)
-			default:
-				re.EventHandler.OnEnd(dataContext)
-			}
-		}
-	}()
-	if re.EventHandler != nil {
-		switch pipeline.GetStatus() {
-		case starriver.PipelineStatusBlocked:
-			re.EventHandler.OnResume(dataContext)
-		default:
-			re.EventHandler.OnStart(dataContext)
-		}
-	}
+	defer func() { core.NotifyEnd(re.EventHandler, dataContext, result.Status) }()
+	core.NotifyStart(re.EventHandler, dataContext, pipeline.GetStatus())
 	select {
 	case re.Semaphore <- struct{}{}:
 		defer re.Semaphore.Release()

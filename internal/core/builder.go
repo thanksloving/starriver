@@ -8,6 +8,7 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/util"
 	"github.com/thanksloving/starriver/registry"
 )
 
@@ -51,7 +52,7 @@ func BuildPipeline(pc starriver.PipelineConf) (starriver.Pipeline, error) {
 
 func build(pc starriver.PipelineConf, catalog registry.Catalog, depth int, parent *budget) (*pipeline, error) {
 	executors := make(map[string]starriver.Executable)
-	compiled, err := compile(pc, catalog, depth, executors)
+	compiled, err := compile(util.CloneConfig(pc), catalog, depth, executors)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +75,7 @@ func (p *plan) start(parent *budget, executors map[string]starriver.Executable) 
 	for id := range p.configs {
 		tasks[id] = dag.TaskState{Status: starriver.TaskStatusInit}
 	}
-	run := &pipeline{plan: p, status: starriver.PipelineStatusInit, execution: dag.NewExecution(tasks)}
+	run := &pipeline{plan: p, status: starriver.PipelineStatusInit, execution: dag.NewExecution(tasks, p.configs)}
 	run.walker = GraphWalker{Pipeline: run, executors: executors, budget: &budget{parent: parent, slots: make(chan struct{}, p.limit)}}
 	return run, nil
 }

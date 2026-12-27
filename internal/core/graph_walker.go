@@ -50,31 +50,26 @@ func (b *budget) release() {
 	}
 }
 
-func failure(err error) dag.Result {
-	return dag.Result{TaskState: dag.TaskState{Status: starriver.TaskStatusFailure, Level: starriver.FailureLevelError, Err: err}}
+// Capture the message while plugin calls are protected. Keep the original
+// error in the chain for errors.Is and errors.As.
+type componentError struct {
+	message string
+	cause   error
 }
+
+func (e componentError) Error() string { return e.message }
+func (e componentError) Unwrap() error { return e.cause }
 
 func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex) (result dag.Result) {
 	id := vertex.ID()
-	tc := walker.Pipeline.GetTaskConfigure(id)
-	defer func() {
-		if result.Status == starriver.TaskStatusBlocked {
-			return
-		}
-		if tc.AlwaysPass {
-			result.Pass = true
-		} else if tc.AbortIfError && result.Level > starriver.FailureLevelWarning {
-			result.Level = starriver.FailureLevelFatal
-		}
-	}()
 	ctx := dc.Context()
 	if err := ctx.Err(); err != nil {
-		return failure(err)
+		return dag.Failure(err)
 	}
 	executable, ok := walker.executors[id]
 	if !ok {
 		if _, control := vertex.(dag.Node); !control {
-			return failure(fmt.Errorf("missing executor for task %q", id))
+			return dag.Failure(fmt.Errorf("missing executor for task %q", id))
 		}
 		return dag.Result{TaskState: dag.TaskState{Status: starriver.TaskStatusSuccess, Pass: true}}
 	}
@@ -83,7 +78,7 @@ func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex)
 		slots = nil
 	}
 	if err := slots.acquire(ctx); err != nil {
-		return failure(err)
+		return dag.Failure(err)
 	}
 	ch := make(chan dag.Result, 1)
 	go func() {
@@ -92,13 +87,13 @@ func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex)
 	}()
 	select {
 	case <-ctx.Done():
-		return failure(dc.Err())
+		return dag.Failure(dc.Err())
 	case result = <-ch:
 		if err := dc.Err(); err == context.DeadlineExceeded {
-			return failure(err)
+			return dag.Failure(err)
 		}
 		if err := ctx.Err(); err != nil {
-			return failure(err)
+			return dag.Failure(err)
 		}
 		return result
 	}
@@ -109,28 +104,31 @@ func (walker *GraphWalker) callback(dc starriver.DataContext, vertex dag.Vertex)
 func (walker *GraphWalker) invoke(dc starriver.DataContext, id string, executable starriver.Executable) (result dag.Result) {
 	defer func() {
 		if r := recover(); r != nil {
-			result = failure(fmt.Errorf("task %q panicked: %v", id, r))
+			result = dag.Failure(fmt.Errorf("task %q panicked: %v", id, r))
 		}
 	}()
 	if err := dc.Err(); err != nil {
-		return failure(err)
+		return dag.Failure(err)
 	}
 	resp := walker.execute(dc, executable)
 	v := reflect.ValueOf(resp)
 	if resp == nil || v.Kind() == reflect.Pointer && v.IsNil() {
-		return failure(fmt.Errorf("task %q returned nil", id))
+		return dag.Failure(fmt.Errorf("task %q returned nil", id))
 	}
 	status := resp.GetStatus()
 	switch status {
 	case starriver.TaskStatusSuccess, starriver.TaskStatusFailure, starriver.TaskStatusBlocked, starriver.TaskStatusSkipped:
 	default:
-		return failure(fmt.Errorf("task %q returned invalid status %q", id, status))
+		return dag.Failure(fmt.Errorf("task %q returned invalid status %q", id, status))
 	}
 	task := dag.TaskState{Status: status, Pass: resp.IsPass(), Level: resp.GetFailureLevel(), Err: resp.GetError()}
 	if status == starriver.TaskStatusFailure && task.Level < starriver.FailureLevelError {
 		task.Level = starriver.FailureLevelError
 	}
-	return dag.Result{TaskState: task, Data: maps.Clone(resp.GetData())}
+	if task.Err != nil {
+		task.Err = componentError{message: task.Err.Error(), cause: task.Err}
+	}
+	return dag.Result{TaskState: task, Data: maps.Clone(resp.GetData()), Infrastructure: infrastructureError(task.Err)}
 }
 
 func (walker *GraphWalker) Walk(graph schedule, dc starriver.DataContext, run *dag.Execution) error {
@@ -160,6 +158,9 @@ func (walker *GraphWalker) execute(dc starriver.DataContext, executable starrive
 		ap := assembleParam{id: executable.ID()}
 		tc := walker.Pipeline.GetTaskConfigure(executable.ID())
 		if param, err = ap.prepareParameter(dc, tc.Params, p.ParameterNew()); err != nil {
+			if _, container := executable.(ChildRunner); container {
+				err = fmt.Errorf("%w: %w", ErrChildSetup, err)
+			}
 			return helper.NewErrorResponse(err)
 		}
 	}

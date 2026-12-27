@@ -53,7 +53,7 @@ func NewDataContext(ctx context.Context, pipeline starriver.Pipeline, initialDat
 		sc.SharedDataStore = builtin.NewSharedDataStore()
 	}
 	factory, _ := sc.SharedDataStore.(childStoreFactory)
-	sc.ctx = context.WithValue(sc.ctx, childOptionsKey{}, childOptions{logger: sc.Logger, store: factory, events: sc.childEvents})
+	sc.ctx = context.WithValue(sc.ctx, childOptionsKey{}, childOptions{logger: sc.Logger, store: factory, events: sc.childEvents, inlineJSON: builtin.UsesDefaultJSON(sc.SharedDataStore)})
 	sc.pipeline = pipeline
 	sc.requestID = fmt.Sprintf("%s#%s", pipeline.GetName(), sc.requestID)
 	sc.Configure(pipeline.GetName(), sc.requestID)

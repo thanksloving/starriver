@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/thanksloving/starriver"
 )
@@ -18,10 +17,11 @@ func (p *plan) validateParams(task *starriver.Task, node starriver.Node, inputs 
 		}
 		return nil
 	}
-	obj := reflect.ValueOf(withParams.ParameterNew())
-	if obj.Kind() != reflect.Pointer || obj.IsNil() || obj.Elem().Kind() != reflect.Struct {
-		return fmt.Errorf("ParameterNew must return a non-nil struct pointer")
+	fields, err := parameterFields(withParams.ParameterNew())
+	if err != nil {
+		return err
 	}
+	ap := assembleParam{id: task.ID}
 	required := make(map[string]bool)
 	for _, in := range inputs {
 		required[in.Key] = in.Required
@@ -37,31 +37,22 @@ func (p *plan) validateParams(task *starriver.Task, node starriver.Node, inputs 
 			return fmt.Errorf("duplicate parameter %q", param.Name)
 		}
 		seen[param.Name] = true
-		field := obj.Elem().FieldByName(param.Name)
-		if !field.CanSet() {
-			return fmt.Errorf("unknown parameter %q", param.Name)
-		}
 		param.Required = param.Required || required[param.Name]
 		static, err := staticParam(*param)
 		if err != nil {
 			return fmt.Errorf("parameter %q: %w", param.Name, err)
 		}
 		if !static {
+			if !fields.FieldByName(param.Name).CanSet() {
+				return fmt.Errorf("unknown parameter %q", param.Name)
+			}
 			continue
 		}
-		raw, err := (&assembleParam{id: task.ID}).getValue(nil, *param)
-		if err != nil {
+		if err := ap.bind(nil, fields, *param); err != nil {
 			return err
 		}
-		if raw == nil {
-			continue
-		}
-		value := reflect.New(field.Type()).Elem()
-		if err := assignParameter(value, raw); err != nil {
-			return fmt.Errorf("parameter %q: %w", param.Name, err)
-		}
 		if childParam != "" && param.Name == childParam {
-			child, ok := value.Interface().(starriver.PipelineConf)
+			child, ok := fields.FieldByName(childParam).Interface().(starriver.PipelineConf)
 			if !ok {
 				return fmt.Errorf("invalid child pipeline parameter %q", childParam)
 			}

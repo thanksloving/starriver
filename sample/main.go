@@ -17,7 +17,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	pc, err := flow.LoadPipelineByYaml(string(config))
+	pc, err := flow.LoadPipelineByYamlStrict(string(config))
 	if err != nil {
 		panic(err)
 	}

@@ -21,31 +21,40 @@ func (ap *assembleParam) prepareParameter(dataContext starriver.DataContext, par
 			err = fmt.Errorf("prepare parameter error, %v", r)
 		}
 	}()
-	v := reflect.ValueOf(paramObj)
-	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
-		return nil, fmt.Errorf("task %q: ParameterNew must return a non-nil struct pointer", ap.id)
-	}
-	v = v.Elem()
-	if err := applyDefaults(v); err != nil {
-		return nil, err
+	v, err := parameterFields(paramObj)
+	if err != nil {
+		return nil, fmt.Errorf("task %q: %w", ap.id, err)
 	}
 	for _, config := range paramConfigs {
-		field := v.FieldByName(config.Name)
-		if !field.CanSet() {
-			return nil, fmt.Errorf("task %q: unknown parameter %q", ap.id, config.Name)
-		}
-		value, err := ap.getValue(dataContext, config)
-		if err != nil {
-			return nil, err
-		}
-		if value == nil {
-			continue
-		}
-		if err := assignParameter(field, value); err != nil {
-			return nil, fmt.Errorf("task %q parameter %q: %w", ap.id, config.Name, err)
+		if err := ap.bind(dataContext, v, config); err != nil {
+			return nil, fmt.Errorf("task %q: %w", ap.id, err)
 		}
 	}
 	return paramObj, nil
+}
+
+// Validation and dispatch use the same defaults, field lookup and conversion.
+func parameterFields(obj any) (reflect.Value, error) {
+	v := reflect.ValueOf(obj)
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return reflect.Value{}, fmt.Errorf("ParameterNew must return a non-nil struct pointer")
+	}
+	return v.Elem(), applyDefaults(v.Elem())
+}
+
+func (ap *assembleParam) bind(dc starriver.DataContext, fields reflect.Value, config starriver.Param) error {
+	field := fields.FieldByName(config.Name)
+	if !field.CanSet() {
+		return fmt.Errorf("unknown parameter %q", config.Name)
+	}
+	value, err := ap.getValue(dc, config)
+	if err != nil || value == nil {
+		return err
+	}
+	if err := assignParameter(field, value); err != nil {
+		return fmt.Errorf("parameter %q: %w", config.Name, err)
+	}
+	return nil
 }
 
 // Only visit tagged fields and nested values. Untagged pointers such as

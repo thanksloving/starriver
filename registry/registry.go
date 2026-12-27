@@ -9,6 +9,7 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 type (
@@ -117,7 +118,7 @@ func cloneComponent(c *starriver.Component) *starriver.Component {
 	copy.Output = maps.Clone(c.Output)
 	copy.Input = slices.Clone(c.Input)
 	for i := range copy.Input {
-		copy.Input[i].Options = slices.Clone(c.Input[i].Options)
+		copy.Input[i].Options = util.CloneConfig(c.Input[i].Options)
 	}
 	return &copy
 }

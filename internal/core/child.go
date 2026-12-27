@@ -17,40 +17,53 @@ type childStoreFactory interface {
 
 type childOptionsKey struct{}
 type childOptions struct {
-	logger starriver.Logger
-	store  childStoreFactory
-	events starriver.EventHandler
+	logger     starriver.Logger
+	store      childStoreFactory
+	events     starriver.EventHandler
+	inlineJSON bool
 }
 
 func SetChildEventHandler(events starriver.EventHandler) ContextOption {
 	return func(dc *dataContext) { dc.childEvents = events }
 }
 
+var ErrChildSetup = errors.New("child pipeline setup error")
+
+func infrastructureError(err error) bool {
+	return errors.Is(err, ErrCheckpoint) || errors.Is(err, ErrChildSetup)
+}
+
+type ChildRequest struct {
+	TaskID     string
+	Definition starriver.PipelineConf
+	Input      map[string]any
+	RequestID  string
+	Checkpoint *ChildCheckpoint
+}
+
 // RunChild reports setup and checkpoint errors separately from business
 // failures so the loop policy can only suppress the latter.
-func RunChild(parent starriver.DataContext, taskID string, conf starriver.PipelineConf,
-	input map[string]any, requestID string, states map[string]starriver.TaskStatus,
-	snapshot []byte) (starriver.Result, error) {
+func RunChild(parent starriver.DataContext, req ChildRequest) (starriver.Result, error) {
 	if err := parent.Err(); err != nil {
 		return starriver.Result{}, err
 	}
 	var child *pipeline
 	var err error
 	if p, ok := parent.Pipeline().(*pipeline); ok {
-		if compiled := p.children[taskID]; compiled != nil {
+		if compiled := p.children[req.TaskID]; compiled != nil {
 			child, err = compiled.start(p.walker.budget, nil)
 		} else {
-			child, err = build(conf, p.catalog, p.depth+1, p.walker.budget)
+			child, err = build(req.Definition, p.catalog, p.depth+1, p.walker.budget)
 		}
 	} else {
-		child, err = build(conf, registry.Snapshot(), 1, nil)
+		child, err = build(req.Definition, registry.Snapshot(), 1, nil)
 	}
 	if err != nil {
-		return starriver.Result{}, fmt.Errorf("build child %q: %w", conf.Name, err)
+		return starriver.Result{}, fmt.Errorf("%w: build child %q: %w", ErrChildSetup, req.Definition.Name, err)
 	}
 	ctx := parent.Context()
 	policy, _ := ctx.Value(childOptionsKey{}).(childOptions)
-	opts := []ContextOption{SetRequestID(requestID), SetChildEventHandler(policy.events)}
+	opts := []ContextOption{SetRequestID(req.RequestID), SetChildEventHandler(policy.events)}
 	if policy.logger != nil {
 		opts = append(opts, SetLogger(policy.logger))
 	}
@@ -61,35 +74,23 @@ func RunChild(parent starriver.DataContext, taskID string, conf starriver.Pipeli
 		store = builtin.NewSharedDataStore()
 	}
 	if store == nil {
-		return starriver.Result{}, errors.New("nil child store")
+		return starriver.Result{}, fmt.Errorf("%w: nil child store", ErrChildSetup)
 	}
-	if states != nil {
-		input = nil // The child may already have updated or removed its initial values.
-		if err := store.Unmarshal(snapshot); err != nil {
+	if cp := req.Checkpoint; cp != nil {
+		req.Input = nil // The child may already have updated or removed its initial values.
+		if err := store.Unmarshal(cp.Snapshot); err != nil {
 			return starriver.Result{}, fmt.Errorf("%w: restore child data: %w", ErrCheckpoint, err)
 		}
-		if err := child.restore(ctx, states, store); err != nil {
+		if err := child.restore(ctx, cp.State, store); err != nil {
 			return starriver.Result{}, fmt.Errorf("%w: restore child: %w", ErrCheckpoint, err)
 		}
 	}
 	opts = append(opts, SetSharedDataStore(store))
-	dc := NewDataContext(ctx, child, input, opts...)
-	if policy.events != nil {
-		if states != nil {
-			policy.events.OnResume(dc)
-		} else {
-			policy.events.OnStart(dc)
-		}
-	}
+	dc := NewDataContext(ctx, child, req.Input, opts...)
+	NotifyStart(policy.events, dc, child.GetStatus())
 	result := child.Run(dc)
-	if policy.events != nil {
-		if result.Status == starriver.PipelineStatusBlocked {
-			policy.events.OnBlocked(dc)
-		} else {
-			policy.events.OnEnd(dc)
-		}
-	}
-	if errors.Is(result.Error, ErrCheckpoint) {
+	NotifyEnd(policy.events, dc, result.Status)
+	if infrastructureError(result.Error) {
 		return result, result.Error
 	}
 	return result, nil

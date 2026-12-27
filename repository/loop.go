@@ -2,12 +2,12 @@ package repository
 
 import (
 	"fmt"
-	"maps"
 	"reflect"
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/helper"
-
+	"github.com/thanksloving/starriver/internal/core"
+	"github.com/thanksloving/starriver/internal/util"
 	"github.com/thanksloving/starriver/registry"
 )
 
@@ -94,10 +94,10 @@ func (l *loopComponent) ParameterNew() interface{} {
 func (l *loopComponent) Execute(dc starriver.DataContext, param interface{}) starriver.Response {
 	p := param.(*loopParam)
 	if p.Items == nil || len(p.PipelineConf.Pipeline) == 0 {
-		return helper.NewErrorResponse(fmt.Errorf("Loop requires Items and PipelineConf"))
+		return helper.NewErrorResponse(fmt.Errorf("%w: Loop requires Items and PipelineConf", core.ErrChildSetup))
 	}
 	if p.MaxLoop < 0 {
-		return helper.NewErrorResponse(fmt.Errorf("MaxLoop cannot be negative"))
+		return helper.NewErrorResponse(fmt.Errorf("%w: MaxLoop cannot be negative", core.ErrChildSetup))
 	}
 	itemKey, indexKey := p.ItemKey, p.IndexKey
 	if itemKey == "" {
@@ -107,36 +107,38 @@ func (l *loopComponent) Execute(dc starriver.DataContext, param interface{}) sta
 		indexKey = "loop_index"
 	}
 	if itemKey == indexKey {
-		return helper.NewErrorResponse(fmt.Errorf("ItemKey and IndexKey must be different"))
+		return helper.NewErrorResponse(fmt.Errorf("%w: ItemKey and IndexKey must be different", core.ErrChildSetup))
 	}
 	limit := len(p.Items)
 	if p.MaxLoop > 0 && p.MaxLoop < limit {
 		limit = p.MaxLoop
 	}
-	checkpoint, err := loadChild(dc, l.ID())
+	checkpoint, err := core.LoadChild(dc, l.ID())
 	if err != nil {
 		return helper.NewErrorResponse(err)
 	}
 	results := make([]map[string]any, 0, limit)
 	if checkpoint != nil {
 		if len(checkpoint.Results) >= limit {
-			return helper.NewErrorResponse(fmt.Errorf("loop checkpoint outside current items"))
+			return helper.NewErrorResponse(fmt.Errorf("%w: loop checkpoint outside current items", core.ErrCheckpoint))
 		}
 		results = append(results, checkpoint.Results...)
 	}
 	for i := len(results); i < limit; i++ {
-		input := make(map[string]any, len(p.InputData)+2)
-		maps.Copy(input, p.InputData)
+		input := util.CloneConfig(p.InputData)
+		if input == nil {
+			input = make(map[string]any, 2)
+		}
 		input[itemKey], input[indexKey] = p.Items[i], i
 		requestID := fmt.Sprintf("%s-loop-%d", dc.GetRequestID(), i)
-		result, err := runChild(dc, l.ID(), p.PipelineConf, input, requestID, checkpoint)
+		result, err := core.RunChild(dc, core.ChildRequest{TaskID: l.ID(), Definition: p.PipelineConf, Input: input, RequestID: requestID, Checkpoint: checkpoint})
 		if err != nil {
 			return helper.NewErrorResponse(fmt.Errorf("loop index %d: %w", i, err))
 		}
 		checkpoint = nil
 		switch result.Status {
 		case starriver.PipelineStatusBlocked:
-			return blockChild(result, results)
+			return core.BlockChild(dc, result, results)
 		case starriver.PipelineStatusFailure:
 			if p.BreakOnError || dc.Err() != nil {
 				return helper.NewErrorResponse(fmt.Errorf("loop index %d: %w", i, result.Error))

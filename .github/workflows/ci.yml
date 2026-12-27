@@ -1,0 +1,29 @@
+name: Go
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.21.5', stable]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -count=1 -timeout=90s ./...
+      - run: go run ./sample -config sample/loop.yml
+      - name: Run race detector
+        if: matrix.go == 'stable'
+        run: go test -race -shuffle=on -count=3 -timeout=180s ./...
+      - name: Measure nested snapshots
+        if: matrix.go == 'stable'
+        run: go test ./flow -run '^$' -bench '^BenchmarkNestedSnapshot$' -benchmem -benchtime=5x

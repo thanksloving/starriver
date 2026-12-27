@@ -170,7 +170,8 @@ func TestConditionEdge(t *testing.T) {
 	}
 	for _, test := range tests {
 		edge := ConditionEdge(a, b, test.key, test.value, test.logic)
-		result := edge.(*conditionEdge).Match(dataContext)
+		result, err := edge.(*conditionEdge).Match(dataContext)
+		assert.NoError(t, err)
 		assert.Equal(t, test.result, result)
 	}
 }

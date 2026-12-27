@@ -48,11 +48,8 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 		limit = len(g.vertices)
 	}
 	completed := make(chan taskResult, limit)
-	deferred := make(map[string]bool)
-	states := make(map[string]outcome)
-	handled := make(map[string]bool)
-	finish := func(id string, state outcome) {
-		states[id] = state
+	w := walkState{Execution: run, deferred: make(map[string]bool), newFailures: make(map[string]bool)}
+	finish := func(id string) {
 		for _, next := range outgoing[id] {
 			remaining[next.ID()]--
 			if remaining[next.ID()] == 0 {
@@ -66,9 +63,9 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 			v := ready[0]
 			ready = ready[1:]
 			id := v.ID()
-			node, cancel, state := prepareNode(dc, v, incoming[id], states, run, handled, deferred)
+			node, cancel := w.prepareNode(dc, v, incoming[id])
 			if node == nil {
-				finish(id, state)
+				finish(id)
 				continue
 			}
 			active++
@@ -84,37 +81,49 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 		active--
 		id, resp := result.id, result.response
 		wasBlocked := run.Task(id).Status == starriver.TaskStatusBlocked
-		run.Set(id, resp.TaskState)
+		w.complete(dc, id, resp)
 		if len(resp.Data) > 0 || wasBlocked {
 			dc.SetCurrentNodeData(id, resp.Data)
 		}
-		switch {
-		case resp.Status == starriver.TaskStatusBlocked:
-			finish(id, pending)
-		case resp.Pass:
-			finish(id, passed)
-		default:
-			if resp.Level == starriver.FailureLevelFatal {
-				dc.Stop()
-			}
-			finish(id, failed)
+		finish(id)
+	}
+	return w.failures()
+}
+
+// Only deferred failures and the set of newly failed tasks are local to a
+// walk. Decisions that must survive a checkpoint live in Execution.
+type walkState struct {
+	*Execution
+	deferred, newFailures map[string]bool
+}
+
+func (w *walkState) complete(dc starriver.DataContext, id string, result Result) {
+	task := result.TaskState
+	if result.Infrastructure {
+		task.Status, task.Pass, task.Level = starriver.TaskStatusFailure, false, starriver.FailureLevelFatal
+	} else {
+		task.applyPolicy(w.configs[id])
+	}
+	if task.Status == starriver.TaskStatusBlocked {
+		task.Matches = w.Task(id).Matches
+	}
+	w.Set(id, task)
+	if task.outcome() == failed {
+		w.newFailures[id] = true
+		if task.Level == starriver.FailureLevelFatal {
+			dc.Stop()
 		}
 	}
-	// Waiting on an alternative is temporary. Keep its error until the
-	// alternative actually succeeds, even across multiple checkpoints.
+}
+
+func (w *walkState) failures() map[string]error {
 	failures := make(map[string]error)
-	for id, task := range run.Snapshot() {
+	for id, task := range w.Snapshot() {
 		if task.Pass || task.Level <= starriver.FailureLevelWarning {
 			continue
 		}
-		if task.Level != starriver.FailureLevelFatal {
-			if handled[id] {
-				task.Handled = true
-				run.Set(id, task)
-			}
-			if task.Handled || deferred[id] {
-				continue
-			}
+		if task.Level != starriver.FailureLevelFatal && (task.Handled || w.deferred[id]) {
+			continue
 		}
 		if task.Err == nil {
 			task.Err = errors.New("failed without an error")
@@ -124,108 +133,41 @@ func (g *acyclicGraph) Walk(dc starriver.DataContext, run *Execution, callback W
 	return failures
 }
 
-// A nil node means the scheduler can propagate the outcome immediately.
-func prepareNode(dc starriver.DataContext, v Vertex, edges []Edge, states map[string]outcome, run *Execution, handled, deferred map[string]bool) (*nodeDataContext, context.CancelFunc, outcome) {
-	id := v.ID()
-	tc := dc.Pipeline().GetTaskConfigure(id)
-	saved := run.Task(id)
-	switch saved.Status {
-	case starriver.TaskStatusSuccess, starriver.TaskStatusSkipped, starriver.TaskStatusFailure:
-		if saved.Pass {
-			// An @any can already have succeeded while another branch was blocked.
-			if n, ok := v.(Node); ok && n.GetType() == NodeTypeAny {
-				for _, edge := range edges {
-					source := edge.Source().ID()
-					if states[source] == failed && matches(dc, edge) {
-						handled[source] = true
-					}
-				}
-			}
-			return nil, nil, passed
-		}
-		if saved.Status == starriver.TaskStatusFailure {
-			return nil, nil, failed
-		}
-		return nil, nil, skipped
-	}
-	node, cancel := newNodeDataContext(dc, tc.Timeout)
-	state := dependencies(node, v, edges, states, handled, deferred, saved.Status == starriver.TaskStatusBlocked)
-	if state == passed && !tc.SkipExecution {
-		return node, cancel, state
-	}
-	cancel()
-	if state != pending {
-		run.Set(id, TaskState{Status: starriver.TaskStatusSkipped, Pass: state == passed})
-	}
-	return nil, nil, state
+func (w *walkState) handle(id string) {
+	task := w.Task(id)
+	task.Handled = true
+	w.Set(id, task)
 }
 
-// Test each condition against its own edge, before merging inputs. A skipped
-// branch is neither a success nor a failure. Explicit skip_execution passes.
-func dependencies(dc *nodeDataContext, v Vertex, edges []Edge, states map[string]outcome, handled, deferred map[string]bool, resuming bool) outcome {
+// A nil node means the scheduler can propagate the outcome immediately.
+func (w *walkState) prepareNode(dc starriver.DataContext, v Vertex, edges []Edge) (*nodeDataContext, context.CancelFunc) {
+	id := v.ID()
+	cfg, saved := w.configs[id], w.Task(id)
 	var kind NodeType
 	if n, ok := v.(Node); ok {
 		kind = n.GetType()
 	}
-	var failures []string
-	matched := 0
-	waiting := false
-	for _, edge := range edges {
-		id := edge.Source().ID()
-		state := states[id]
-		if state == pending {
-			waiting = true
-			continue
+	if saved.outcome() != pending {
+		if saved.Pass && kind == NodeTypeAny {
+			w.handleNewFailures(dc, cfg, edges)
 		}
-		if !resuming && !matches(dc, edge) {
-			continue
-		}
-		if state == failed {
-			failures = append(failures, id)
-		}
-		if state != passed && !(kind == NodeTypeNot && state == failed) {
-			continue
-		}
-		matched++
-		dc.AppendPrevTask(id)
-		dc.AppendProperties(edge.Properties())
+		return nil, nil
 	}
-	eligible := false
-	switch kind {
-	case NodeTypeAny:
-		eligible = matched > 0 || len(edges) == 0
-	case NodeTypeNot:
-		eligible = len(failures) == 1
-	default:
-		eligible = matched == len(edges)
+	node, cancel := newNodeDataContext(dc, cfg.Timeout)
+	state, err := w.dependencies(node, kind, edges, &saved)
+	if err != nil {
+		cancel()
+		w.complete(dc, id, Failure(err))
+		return nil, nil
 	}
-	if (eligible || waiting) && (kind == NodeTypeNot || kind == NodeTypeAny) {
-		for _, id := range failures {
-			if eligible {
-				handled[id] = true
-			} else {
-				deferred[id] = true
-			}
-		}
+	if state == passed && !cfg.SkipExecution {
+		w.Set(id, saved)
+		return node, cancel
 	}
-	if eligible {
-		return passed
+	cancel()
+	if state != pending {
+		saved = TaskState{Status: starriver.TaskStatusSkipped, Pass: state == passed}
 	}
-	if waiting {
-		return pending
-	}
-	return skipped
-}
-
-func matches(dc starriver.DataContext, edge Edge) bool {
-	condition, ok := edge.(IsConditionalEdge)
-	if !ok {
-		return true
-	}
-	base := dc
-	if node, ok := dc.(*nodeDataContext); ok {
-		base = node.DataContext
-	}
-	source := &nodeDataContext{ctx: dc.Context(), DataContext: base, PrevTaskIDList: []string{edge.Source().ID()}, Properties: edge.Properties()}
-	return condition.Match(source)
+	w.Set(id, saved)
+	return nil, nil
 }

@@ -14,6 +14,7 @@ type (
 		nodeLock sync.RWMutex `json:"-" yaml:"-"  msgpack:"-"`
 		Codec    Codec        `json:"-" yaml:"-" msgpack:"-"`
 		dataStore
+		legacy bool
 	}
 
 	dataStore struct {
@@ -108,6 +109,7 @@ func (sds *defaultSharedDataStore) Unmarshal(data []byte) error {
 	if err := sds.Codec.Unmarshal(data, &ds); err != nil {
 		return err
 	}
+	sds.legacy = ds.Data != nil && ds.NodeData != nil && ds.NodeData[""] == nil
 	if ds.Data == nil {
 		ds.Data = make(map[string]any)
 	}
@@ -121,4 +123,22 @@ func (sds *defaultSharedDataStore) Unmarshal(data []byte) error {
 // NewChildStore shares the codec but never shares task data.
 func (sds *defaultSharedDataStore) NewChildStore() starriver.SharedDataStore {
 	return NewSharedDataStore(WithCodec(sds.Codec))
+}
+
+// HasLegacySnapshot distinguishes a loaded, pre-metadata snapshot from an
+// empty store. Never infer successful work from caller-supplied statuses alone.
+func (sds *defaultSharedDataStore) HasLegacySnapshot() bool {
+	sds.nodeLock.RLock()
+	defer sds.nodeLock.RUnlock()
+	return sds.legacy
+}
+
+// Only the built-in JSON codec supports embedding child snapshots as raw JSON.
+func UsesDefaultJSON(store starriver.SharedDataStore) bool {
+	s, ok := store.(*defaultSharedDataStore)
+	if !ok {
+		return false
+	}
+	_, ok = s.Codec.(*defaultCodec)
+	return ok
 }

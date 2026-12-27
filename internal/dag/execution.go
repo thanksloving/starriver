@@ -14,18 +14,20 @@ type TaskState struct {
 	Pass    bool
 	Level   starriver.FailureLevel
 	Handled bool
-	Err     error `json:"-"`
+	Matches map[string]bool `json:",omitempty"`
+	Err     error           `json:"-"`
 }
 
 // Execution belongs to one pipeline run. Only the scheduler writes during a
 // walk. Components may concurrently inspect progress through Pipeline.
 type Execution struct {
-	mu    sync.RWMutex
-	tasks map[string]TaskState
+	mu      sync.RWMutex
+	tasks   map[string]TaskState
+	configs map[string]starriver.TaskConfigure
 }
 
-func NewExecution(tasks map[string]TaskState) *Execution {
-	return &Execution{tasks: tasks}
+func NewExecution(tasks map[string]TaskState, configs map[string]starriver.TaskConfigure) *Execution {
+	return &Execution{tasks: tasks, configs: configs}
 }
 
 func (e *Execution) Task(id string) TaskState {
@@ -50,5 +52,36 @@ func (e *Execution) Snapshot() map[string]TaskState {
 // is called after the result leaves the protected worker.
 type Result struct {
 	TaskState
-	Data map[string]any
+	Infrastructure bool
+	Data           map[string]any
+}
+
+func Failure(err error) Result {
+	return Result{TaskState: TaskState{Status: starriver.TaskStatusFailure, Level: starriver.FailureLevelError, Err: err}}
+}
+
+// Live and restored tasks follow the same routing rules.
+func (t TaskState) outcome() outcome {
+	switch {
+	case t.Status == starriver.TaskStatusBlocked || t.Status == starriver.TaskStatusInit:
+		return pending
+	case t.Pass:
+		return passed
+	case t.Status == starriver.TaskStatusFailure:
+		return failed
+	default:
+		return skipped
+	}
+}
+
+func (t *TaskState) applyPolicy(cfg starriver.TaskConfigure) {
+	if t.Status == starriver.TaskStatusBlocked {
+		t.Pass = false
+		return
+	}
+	if cfg.AlwaysPass {
+		t.Pass = true
+	} else if cfg.AbortIfError && t.Level > starriver.FailureLevelWarning {
+		t.Level = starriver.FailureLevelFatal
+	}
 }

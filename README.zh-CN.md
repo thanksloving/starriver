@@ -69,7 +69,7 @@ depends:
       channel: app
 ```
 
-条件只读取本条边的属性、对应上游输出和共享数据。支持 `in`、`==`、`!=`、`>`、`<`、`>=` 和 `<=`。旧配置的 `type` 仍可作为 `operator` 的别名。`in` 要求列表。数字按数值比较，等值判断区分数字和字符串。
+条件只读取本条边的属性、对应上游输出和共享数据。支持 `in`、`==`、`!=`、`>`、`<`、`>=` 和 `<=`。旧配置的 `type` 仍可作为 `operator` 的别名。`in` 要求列表。JSON 数字按十进制精确比较，支持小数、指数和大整数。等值判断区分数字和字符串。缺少键时条件不匹配，读取超时或数字非法时目标任务失败。
 
 | 场景 | 处理方式 |
 | --- | --- |
@@ -77,7 +77,7 @@ depends:
 | `@any` | 等各上游返回后，只要一条依赖通过即可放行。全部失败时保留错误 |
 | `@not` | 只接受一个依赖，实际失败才触发降级。条件未命中和阻塞都不会触发降级 |
 | `skip_execution: true` | 依赖满足时跳过组件执行，向下游放行 |
-| `always_pass: true` | 保留任务真实状态，失败仍放行，阻塞仍需恢复 |
+| `always_pass: true` | 保留任务真实状态，业务失败仍放行，阻塞仍需恢复 |
 | `abort_if_error: true` | 遇到未被 `always_pass` 放行的错误时取消本次流程 |
 | `blocked` | 仍需等待的后继保持 `init`。保存快照后才能恢复 |
 
@@ -99,7 +99,7 @@ go run ./sample -config sample/loop.yml
 // 需要导入 context、os 和 github.com/thanksloving/starriver/flow。
 raw, err := os.ReadFile("sample/loop.yml")
 if err != nil { panic(err) }
-conf, err := flow.LoadPipelineByYaml(string(raw)) // JSON 使用 flow.LoadPipelineByJson
+conf, err := flow.LoadPipelineByYamlStrict(string(raw)) // JSON 使用 flow.LoadPipelineByJsonStrict
 if err != nil { panic(err) }
 p, err := flow.NewPipeline(*conf)
 if err != nil { panic(err) }
@@ -109,6 +109,10 @@ defer engine.Destroy()
 result := engine.Run(dc, p)
 if result.Error != nil { panic(result.Error) }
 ```
+
+推荐使用严格加载器检查未知配置字段，检查范围包括 `Loop` 和 `SubPipeline` 中以字面量给出的子流程。`env`、`properties` 和普通字面量中的业务键可以自定义。严格加载器还会拒绝重复的 JSON 键和包含多份文档的 YAML。
+
+原有的 `LoadPipelineByYaml` 和 `LoadPipelineByJson` 仍允许额外的流程元数据。所有加载器都会拒绝依赖项和条件中的未知字段，避免把 `condition` 写成 `conditions` 后意外放行。
 
 每次独立执行都用同一份配置新建 Pipeline 和 DataContext。引擎可复用。`engine.Schedule(spec, *conf, data)` 使用含秒的六字段 cron 表达式，注册失败时返回错误，每次触发都会新建流程。`CronRun` 会把注册错误写入日志。使用 `engine.Destroy()` 停止调度。
 
@@ -140,12 +144,12 @@ pipeline:
 
 - 两者都接受 `PipelineConf` 和可选的 `InputData`。即使输入列表为空，静态子图也会在构建时校验。每次迭代复用执行计划，单独创建执行器和工作台。子流程最多嵌套 32 层。`SubPipeline` 将子流程声明的输出放入 `Result`。
 - `Loop` 接受数组或切片 `Items`，按输入顺序串行运行，输出 `Results`。键名默认为 `loop_item` 和从零开始的 `loop_index`，可用 `ItemKey`、`IndexKey` 修改。`MaxLoop` 为 0 时遍历全部，正数限制次数。
-- `BreakOnError` 默认开启。关闭后，业务失败项在结果中占一个 `nil` 位置。配置构建或检查点保存、恢复失败仍会终止循环。子流程阻塞时，父流程保存当前子流程和已完成的结果。保持流程定义和输入列表顺序不变，恢复后从当前项继续。
+- `BreakOnError` 默认开启。关闭后，业务失败项在结果中占一个 `nil` 位置。即便配置了 `always_pass: true`，子流程构建、检查点保存或恢复失败也会终止流程。可用 `errors.Is` 配合 `flow.ErrChildSetup` 或 `flow.ErrCheckpoint` 区分这两类错误。子流程阻塞时，父流程保存当前子流程和已完成的结果。保持流程定义和输入列表顺序不变，恢复后从当前项继续。
 - 子流程继承父级取消信号、日志和内置存储的编解码器。在工作台上使用 `flow.SetChildEventHandler(handler)` 可接收子流程事件。
 
 ## 阻塞与恢复
 
-组件可返回 `helper.NewBlockedResponse()`，也可通过 `helper.NewBlockedDataResponse(data)` 保存节点数据。请成对保存 `result.State` 和 `result.Snapshot`。`Rebuild` 会核对任务状态与流程定义，保留已完成任务的放行决定，允许通过 `initialData` 覆盖共享数据。旧快照若无法区分跳过原因或还原失败处理结果，会返回可用 `errors.Is(err, flow.ErrCheckpoint)` 判断的错误。
+组件可返回 `helper.NewBlockedResponse()`，也可通过 `helper.NewBlockedDataResponse(data)` 保存节点数据。请成对保存 `result.State` 和 `result.Snapshot`。`Rebuild` 会核对任务状态与流程定义，保留已完成任务和等待汇合的任务已经做出的条件判断，允许通过 `initialData` 覆盖共享数据。旧快照若无法区分跳过原因或还原失败处理结果，会返回可用 `errors.Is(err, flow.ErrCheckpoint)` 判断的错误。
 
 ```go
 if result.Status == starriver.PipelineStatusBlocked {
@@ -158,9 +162,13 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
+新版写入 v2 检查点，默认 JSON 编解码器直接嵌入子流程快照。新版仍可读取 v1，负责恢复 v2 快照的工作进程需要先升级。刚创建的空存储无法恢复流程。自定义存储若需读取没有版本元数据的旧快照，应实现 `HasLegacySnapshot() bool`，仅在已加载旧快照时返回 true。
+
 JSON 配置和默认快照中的动态数字会解码为 `json.Number`。可使用 `flow.NewSharedDataStore(flow.WithCodec(codec))` 创建存储，通过 `flow.SetSharedDataStore(store)` 注入。自定义存储可实现 `NewChildStore() starriver.SharedDataStore` 为子流程创建独立存储。
 
 ## 自定义组件
+
+引擎在构建时复制配置，每次调用组件都会单独复制字面量中的 map 和切片。从共享存储读取的值、运行时句柄和带私有字段的 Go 对象仍可能共享，修改这些值时需要同步访问。
 
 组件实现 `starriver.Executable` 的 `ID()` 和 `Execute`。需要参数时实现 `ParameterNew() interface{}`，每次返回新的结构体指针。可嵌入 `helper.SkeletonWithParameter` 提供这两个辅助方法。
 

@@ -44,7 +44,7 @@ func main() {
     raw, err := os.ReadFile("sample/loop.yml")
     if err != nil { panic(err) }
 
-    conf, err := flow.LoadPipelineByYaml(string(raw))
+    conf, err := flow.LoadPipelineByYamlStrict(string(raw))
     if err != nil { panic(err) }
 
     pipeline, err := flow.NewPipeline(*conf)
@@ -60,7 +60,11 @@ func main() {
 }
 ```
 
-JSON を使う場合は `flow.LoadPipelineByJson` を呼び出します。独立した実行ごとに新しい Pipeline と DataContext を作成してください。RiverEngine は再利用できます。完了した Pipeline インスタンスは再実行できません。
+JSON の場合は `flow.LoadPipelineByJsonStrict` を使います。どちらの厳格なローダーも、`Loop` と `SubPipeline` のリテラルで指定した子定義を含め、未知の設定項目を拒否します。`env`、`properties`、通常のリテラルには任意のキーを使えます。JSON の重複キーと複数の YAML ドキュメントもエラーになります。
+
+従来の `LoadPipelineByYaml` と `LoadPipelineByJson` は追加のメタデータを受け付けます。どのローダーでも、`condition` を `conditions` と誤記して制約が外れるのを防ぐため、依存関係と条件の未知の項目を拒否します。
+
+独立した実行ごとに新しい Pipeline と DataContext を作成してください。RiverEngine は再利用できます。完了した Pipeline インスタンスは再実行できません。
 
 ## ワークフローの構成
 
@@ -94,7 +98,7 @@ pipeline:
           source: workflow
 ```
 
-条件演算子は `in`、`==`、`!=`、`>`、`<`、`>=`、`<=` です。従来の `type` キーも `operator` の別名として使用できます。`in` の値にはリストを指定します。数値は Go と JSON の型をまたいで値を比較します。等値判定では文字列と数値を区別します。
+条件演算子は `in`、`==`、`!=`、`>`、`<`、`>=`、`<=` です。従来の `type` キーも `operator` の別名として使用できます。`in` の値にはリストを指定します。JSON の数値は小数、指数表記、大きな整数の精度を保って比較します。等値判定では文字列と数値を区別します。キーが存在しない場合は条件不一致となり、読み取りのタイムアウトや不正な数値は対象タスクの失敗になります。
 
 タスクがデータを取得する順序は次のとおりです。
 
@@ -111,7 +115,7 @@ pipeline:
 | `@any` | 依存先のうち一つ以上が成功すれば通過します。すべて失敗した場合は、その失敗が結果に残ります。 |
 | `@not` | 依存先は一つだけ指定できます。そのタスクが実際に失敗した場合に通過します。スキップ、条件不一致、ブロックでは発動しません。 |
 | `skip_execution` | 依存条件を満たしたうえで、コンポーネントを実行せず後続へ進みます。 |
-| `always_pass` | タスクが失敗しても後続へ進みます。タスク状態には失敗が記録されます。ブロック状態は復元が必要です。 |
+| `always_pass` | 業務処理が失敗しても後続へ進みます。タスク状態には失敗が記録されます。ブロック状態は復元が必要です。 |
 | `abort_if_error` | エラーレベルの失敗時にパイプラインをキャンセルします。 |
 | `timeout` | パイプラインまたはタスクの期限を設定します。タスクの値はコンポーネント既定値より優先され、親コンテキストの期限も適用されます。 |
 
@@ -129,7 +133,7 @@ pipeline:
 go run ./sample -config sample/loop.yml
 ```
 
-子タスクがブロックされると親がチェックポイントを保存します。定義と項目の順序を変えずに復元すると、その項目から再開できます。`BreakOnError` が無効でもチェックポイントの失敗時にはループを中止します。子は親のキャンセル、ロガー、組み込みストアのコーデックを引き継ぎます。子のイベントを受け取るにはデータコンテキストに `flow.SetChildEventHandler(handler)` を指定します。
+子タスクがブロックされると親がチェックポイントを保存します。定義と項目の順序を変えずに復元すると、その項目から再開できます。子フローの構築やチェックポイントの処理に失敗すると、`BreakOnError: false` や `always_pass: true` でも実行が止まります。`errors.Is` と `flow.ErrChildSetup` または `flow.ErrCheckpoint` で判別できます。子は親のキャンセル、ロガー、組み込みストアのコーデックを引き継ぎます。子のイベントを受け取るにはデータコンテキストに `flow.SetChildEventHandler(handler)` を指定します。
 
 ## ブロックと再開
 
@@ -148,11 +152,15 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
-タスク状態とスナップショットを対で保存してください。`Rebuild` はタスク状態と定義を照合し、完了済みタスクの分岐判定を維持します。共有データは初期データで上書きできます。旧形式でスキップや失敗の判定を復元できない場合は `errors.Is(err, flow.ErrCheckpoint)` でエラーを判別できます。
+タスク状態とスナップショットを対で保存してください。`Rebuild` はタスク状態と定義を照合し、完了済みタスクと合流待ちのタスクで確定した分岐判定を維持します。共有データは初期データで上書きできます。旧形式でスキップや失敗の判定を復元できない場合は `errors.Is(err, flow.ErrCheckpoint)` でエラーを判別できます。
+
+新しいチェックポイントはバージョン 2 です。既定の JSON コーデックは子のスナップショットを直接埋め込みます。バージョン 1 の読み込みにも対応しています。バージョン 2 を復元するワーカーは事前に更新してください。作成直後の空のストアからは復元できません。バージョン情報のない旧形式を扱う独自ストアは `HasLegacySnapshot() bool` を実装し、旧形式を読み込んだ場合だけ true を返してください。
 
 JSON 設定と既定のスナップショットで動的な数値は `json.Number` として読み込まれます。別のコーデックを使う場合は `flow.NewSharedDataStore(flow.WithCodec(codec))` で作成したストアを `flow.SetSharedDataStore(store)` で指定します。独自ストアでは `NewChildStore() starriver.SharedDataStore` を実装して子専用のストアを作成できます。
 
 ## コンポーネントの作成
+
+ビルド時に設定をコピーし、リテラルのマップとスライスは呼び出しごとに複製します。共有ストアから取得した値、実行時のハンドル、非公開フィールドを持つ Go オブジェクトは共有される場合があります。変更時にはアクセスを同期してください。
 
 コンポーネントは `starriver.Executable` を実装します。設定パラメーターが必要な場合は `WithParameters` も実装してください。`ParameterNew` は呼び出しごとに新しい構造体ポインターを返す必要があります。
 

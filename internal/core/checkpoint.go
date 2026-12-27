@@ -15,7 +15,7 @@ import (
 // The empty node ID is reserved by the builder. Keeping metadata in node
 // storage makes the checkpoint work with any SharedDataStore codec.
 const checkpointKey = "starriver.execution"
-const checkpointVersion = 1
+const checkpointVersion = 2
 
 var ErrCheckpoint = errors.New("pipeline checkpoint error")
 
@@ -74,7 +74,12 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 	}
 	raw, exists := store.GetDependNodeValue(ctx, "", checkpointKey)
 	var cp checkpoint
-	if exists {
+	if !exists {
+		legacy, ok := store.(interface{ HasLegacySnapshot() bool })
+		if !ok || !legacy.HasLegacySnapshot() {
+			return errors.New("missing checkpoint metadata")
+		}
+	} else {
 		data, ok := raw.(string)
 		if !ok {
 			return fmt.Errorf("invalid checkpoint data")
@@ -82,7 +87,7 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 		if err := json.Unmarshal([]byte(data), &cp); err != nil {
 			return err
 		}
-		if cp.Version != checkpointVersion {
+		if cp.Version != 1 && cp.Version != checkpointVersion {
 			return fmt.Errorf("unsupported checkpoint version %d", cp.Version)
 		}
 		digest, err := p.fingerprint()
@@ -128,7 +133,7 @@ func (p *pipeline) restore(ctx context.Context, states map[string]starriver.Task
 	if !blocked {
 		return errors.New("checkpoint has no blocked tasks")
 	}
-	p.execution = dag.NewExecution(tasks)
+	p.execution = dag.NewExecution(tasks, p.configs)
 	p.status = starriver.PipelineStatusBlocked
 	return nil
 }

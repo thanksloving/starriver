@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/thanksloving/starriver"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 type nodeDataContext struct {
@@ -35,7 +36,7 @@ func newNodeDataContext(dataContext starriver.DataContext, timeout *time.Duratio
 func (ndc *nodeDataContext) AppendProperties(properties map[string]interface{}) {
 	for k, v := range properties {
 		if _, ok := ndc.Properties[k]; !ok {
-			ndc.Properties[k] = v
+			ndc.Properties[k] = util.CloneConfig(v)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package starriver
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -41,22 +42,36 @@ type (
 // Accept the original documented "type" spelling as well as "operator".
 // Keep the public Condition type identical to the original anonymous struct.
 type dependWire struct {
+	Extra      map[string]any `yaml:",inline" json:"-"`
 	ID         string         `yaml:"task" json:"task"`
 	Properties map[string]any `yaml:"properties" json:"properties"`
 	Condition  *struct {
 		Condition `yaml:",inline"`
+		Extra     map[string]any    `yaml:",inline" json:"-"`
 		Type      ConditionOperator `yaml:"type" json:"type"`
 	} `yaml:"condition" json:"condition"`
 }
 
-func (d *Depend) decode(w dependWire) {
+func (d *Depend) decode(w dependWire) error {
+	// A dropped dependency field can turn a gated task into an unconditional
+	// one. Keep arbitrary user data under properties and condition.value.
+	for key := range w.Extra {
+		return fmt.Errorf("unknown dependency field %q", key)
+	}
 	*d = Depend{ID: w.ID, Properties: w.Properties}
 	if c := w.Condition; c != nil {
+		for key := range c.Extra {
+			return fmt.Errorf("unknown condition field %q", key)
+		}
+		if c.Operator != "" && c.Type != "" && c.Operator != c.Type {
+			return fmt.Errorf("conflicting condition operator and type")
+		}
 		if c.Operator == "" {
 			c.Operator = c.Type
 		}
 		d.Condition = &c.Condition
 	}
+	return nil
 }
 
 func (d *Depend) UnmarshalYAML(n *yaml.Node) error {
@@ -64,17 +79,18 @@ func (d *Depend) UnmarshalYAML(n *yaml.Node) error {
 	if err := n.Decode(&w); err != nil {
 		return err
 	}
-	d.decode(w)
-	return nil
+	return d.decode(w)
 }
 
 func (d *Depend) UnmarshalJSON(data []byte) error {
 	var w dependWire
-	if err := decodeConfig(data, &w); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&w); err != nil {
 		return err
 	}
-	d.decode(w)
-	return nil
+	return d.decode(w)
 }
 
 // JSON accepts both Go duration strings and the original integer nanoseconds.

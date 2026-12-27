@@ -44,7 +44,7 @@ func main() {
     raw, err := os.ReadFile("sample/loop.yml")
     if err != nil { panic(err) }
 
-    conf, err := flow.LoadPipelineByYaml(string(raw))
+    conf, err := flow.LoadPipelineByYamlStrict(string(raw))
     if err != nil { panic(err) }
 
     pipeline, err := flow.NewPipeline(*conf)
@@ -60,7 +60,11 @@ func main() {
 }
 ```
 
-Use `flow.LoadPipelineByJson` for JSON. Create a new pipeline and data context for each independent run. A `RiverEngine` can be reused. A completed pipeline instance cannot be run again.
+For JSON, use `flow.LoadPipelineByJsonStrict`. Both strict loaders reject unknown configuration fields, including those in literal `Loop` and `SubPipeline` definitions. User data in `env`, `properties` and ordinary literals can have arbitrary keys. The strict loaders also reject duplicate JSON keys and multiple YAML documents.
+
+The original `LoadPipelineByYaml` and `LoadPipelineByJson` loaders still accept extra workflow metadata. All loaders reject unknown fields on dependencies and conditions, so a typo such as `conditions` cannot silently remove a gate.
+
+Create a new pipeline and data context for each independent run. A `RiverEngine` can be reused. A completed pipeline instance cannot be run again.
 
 ## Workflow model
 
@@ -95,7 +99,7 @@ pipeline:
 ```
 
 
-Conditions support `in`, `==`, `!=`, `>`, `<`, `>=`, and `<=`. The legacy key `type` is accepted as an alias for `operator`. `in` requires a list. Numeric values compare by value across Go and JSON number types. Equality keeps strings distinct from numbers.
+Conditions support `in`, `==`, `!=`, `>`, `<`, `>=`, and `<=`. The legacy key `type` is accepted as an alias for `operator`. `in` requires a list. JSON numbers retain decimal precision, including exponents and large integers. Equality keeps strings distinct from numbers. A missing key leaves the edge unmatched. A read timeout or invalid number fails the target task.
 
 Each task reads data in this order:
 
@@ -112,7 +116,7 @@ If multiple upstream tasks provide the same key, the first task ID in lexical or
 | `@any` | Passes when at least one dependency passes. If all fail, the failures remain visible. |
 | `@not` | Requires exactly one dependency and passes only when that task fails. A skipped, unmatched, or blocked dependency does not trigger it. |
 | `skip_execution` | When dependencies pass, skips the component and lets downstream tasks proceed. |
-| `always_pass` | A failed task allows downstream tasks to proceed. Its failure remains in task state. A blocked task still needs resume. |
+| `always_pass` | A business failure allows downstream tasks to proceed. Its failure remains in task state. A blocked task still needs resume. |
 | `abort_if_error` | Cancels the pipeline after an error-level failure. |
 | `timeout` | Sets a pipeline or task deadline. Task timeout overrides the component default and remains bounded by the parent context. |
 
@@ -130,7 +134,7 @@ Example: `sample/loop.yml` extracts `a`, `b`, and `c`, then runs the child workf
 go run ./sample -config sample/loop.yml
 ```
 
-A blocked child saves a checkpoint with its parent. Resume with the same definition and item order to continue at the blocked item. Checkpoint errors stop the loop even when `BreakOnError` is false. Child workflows inherit cancellation, logging and the built-in store’s codec. Use `flow.SetChildEventHandler(handler)` on the data context to observe child runs.
+A blocked child saves a checkpoint with its parent. Resume with the same definition and item order to continue at the blocked item. Child setup and checkpoint errors stop the workflow even with `BreakOnError: false` or `always_pass: true`. Use `errors.Is` with `flow.ErrChildSetup` or `flow.ErrCheckpoint` to identify them. Child workflows inherit cancellation, logging and the built-in store’s codec. Use `flow.SetChildEventHandler(handler)` on the data context to observe child runs.
 
 ## Blocked workflows and resume
 
@@ -149,7 +153,9 @@ if result.Status == starriver.PipelineStatusBlocked {
 }
 ```
 
-Pass overrides as initial data to `Rebuild`. It verifies task states and the workflow definition before resuming. Completed tasks keep their original routing decisions. Older snapshots with ambiguous skips or failures return `flow.ErrCheckpoint` through `errors.Is`. Store each state and snapshot together.
+Pass overrides as initial data to `Rebuild`. It verifies task states and the workflow definition before resuming. Completed tasks and pending joins keep the edge decisions they have already made. Older snapshots with ambiguous skips or failures return `flow.ErrCheckpoint` through `errors.Is`. Store each state and snapshot together.
+
+New checkpoints use version 2. The default JSON codec embeds nested snapshots directly. The reader accepts version 1. Upgrade every worker that can resume a workflow before routing version 2 snapshots to it. A fresh empty store cannot restore a workflow. Custom stores loading snapshots without version metadata must implement `HasLegacySnapshot() bool` and return true only after loading a legacy snapshot.
 
 JSON configuration and the default snapshot codec preserve dynamic numbers as `json.Number`. Use `flow.NewSharedDataStore(flow.WithCodec(codec))` with `flow.SetSharedDataStore(store)` for another codec. Custom stores may implement `NewChildStore() starriver.SharedDataStore` to supply isolated child stores.
 
@@ -193,6 +199,8 @@ func init() {
 ```
 
 Register components before building the pipeline. Each build captures the registered factories for its entire run. Use `registry.Namespace("example")` and the task’s `namespace` field to scope a name.
+
+The builder copies configuration data. Each invocation receives a separate copy of literal maps and slices. Values read from the shared store, runtime handles and Go objects with private state can remain shared. Synchronize access to mutable shared values.
 
 Parameters support `literal`, `variable`, `complex` (array) and `mapping` (map). The builder checks required inputs, duplicate names and literal types. Missing required variables fail at execution time. See [types.go](types.go) for the optional `Before`, `After`, `OnSuccess` and `OnFailure` hooks.
 

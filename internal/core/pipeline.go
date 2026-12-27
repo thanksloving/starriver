@@ -6,6 +6,7 @@ import (
 
 	"github.com/thanksloving/starriver"
 	"github.com/thanksloving/starriver/internal/dag"
+	"github.com/thanksloving/starriver/internal/util"
 )
 
 var (
@@ -27,7 +28,7 @@ func (p *pipeline) GetName() string {
 
 func (p *pipeline) GetTaskConfigure(taskId string) starriver.TaskConfigure {
 	if config, ok := p.configs[taskId]; ok {
-		return config
+		return util.CloneConfig(config)
 	}
 	return starriver.TaskConfigure{}
 }
@@ -43,7 +44,7 @@ func (p *pipeline) Env(key string) (interface{}, bool) {
 		return nil, false
 	}
 	val, ok := p.definition.Env[key]
-	return val, ok
+	return util.CloneConfig(val), ok
 }
 
 func (p *pipeline) GetTaskStatus(taskID string) starriver.TaskStatus {

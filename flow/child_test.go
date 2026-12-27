@@ -164,3 +164,112 @@ pipeline:
 	require.Equal(t, starriver.PipelineStatusSuccess, result.Status)
 	assert.EqualValues(t, 2, codec.restored.Load())
 }
+
+type editParams struct{ Bag map[string]any }
+type editLiteral struct{ helper.SkeletonWithParameter }
+
+func (*editLiteral) Execute(_ starriver.DataContext, input any) starriver.Response {
+	values := input.(*editParams).Bag["items"].([]any)
+	old := values[0]
+	values[0] = "changed"
+	return helper.NewSuccessDataResponse(map[string]any{"old": old})
+}
+
+func TestChild_IsolatedLiterals(t *testing.T) {
+	registry.Register("EditLiteral", "", func(id string) starriver.Executable {
+		return &editLiteral{helper.NewSkeletonWithParameter(id, &editParams{})}
+	})
+	pc := parseConfig(t, `
+result: [Results]
+pipeline:
+  - task: loop
+    name: Loop
+    config:
+      params:
+        - {name: Items, type: literal, literal: [a, b]}
+        - name: PipelineConf
+          type: literal
+          literal:
+            result: [old]
+            pipeline:
+              - task: edit
+                name: EditLiteral
+                config:
+                  params: [{name: Bag, type: literal, literal: {items: [initial]}}]
+`)
+	results := make(chan starriver.Result, 2)
+	for i := 0; i < 2; i++ {
+		p := buildConfig(t, pc)
+		go func() { results <- p.Run(NewDataContext(context.Background(), p, nil)) }()
+	}
+	for i := 0; i < 2; i++ {
+		r := <-results
+		require.NoError(t, r.Error)
+		assert.Equal(t, []map[string]any{{"old": "initial"}, {"old": "initial"}}, r.Data["Results"])
+	}
+}
+
+func TestChild_ErrorsSurviveLoopPolicies(t *testing.T) {
+	registerTask("BadSnapshot", func(dc starriver.DataContext) starriver.Response {
+		dc.Set("bad", make(chan int))
+		return helper.NewBlockedResponse()
+	})
+	for _, tc := range []struct {
+		name, want string
+		kind       error
+	}{
+		{"UnregisteredChild", "unknown component", ErrChildSetup},
+		{"BadSnapshot", "checkpoint", ErrCheckpoint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runYAML(t, `
+pipeline:
+  - task: loop
+    name: Loop
+    config:
+      params:
+        - {name: Items, type: literal, literal: [{pipeline: [{task: leaf, name: `+tc.name+`}]}]}
+        - {name: BreakOnError, type: literal, literal: false}
+        - name: PipelineConf
+          type: literal
+          literal:
+            pipeline:
+              - task: child
+                name: SubPipeline
+                config:
+                  always_pass: true
+                  params: [{name: PipelineConf, type: variable, variable: loop_item}]
+  - {task: fallback, name: "@not", depends: [{task: loop}]}
+`, nil)
+			require.ErrorContains(t, r.Error, tc.want)
+			assert.ErrorIs(t, r.Error, tc.kind)
+			assert.Equal(t, starriver.PipelineStatusFailure, r.Status)
+			assert.Equal(t, starriver.TaskStatusInit, r.State["fallback"])
+		})
+	}
+}
+
+func TestPipeline_ConfigurationAccessorsReturnCopies(t *testing.T) {
+	registry.Register("ConfigWriter", "", func(id string) starriver.Executable {
+		return &editLiteral{helper.NewSkeletonWithParameter(id, &editParams{})}
+	})
+	pc := parseConfig(t, `
+env: {scope: [local]}
+result: [old]
+pipeline:
+  - task: edit
+    name: ConfigWriter
+    config:
+      params: [{name: Bag, type: literal, literal: {items: [initial]}}]
+`)
+	p := buildConfig(t, pc)
+	p.GetTaskConfigure("edit").Params[0].Literal.(map[string]any)["items"].([]any)[0] = "changed"
+	first, _ := p.Env("scope")
+	first.([]any)[0] = "changed"
+	second, _ := p.Env("scope")
+	assert.Equal(t, []any{"local"}, second)
+	r := p.Run(NewDataContext(context.Background(), p, nil))
+	require.NoError(t, r.Error)
+	assert.Equal(t, "initial", r.Data["old"])
+	assert.Equal(t, "initial", pc.Pipeline[0].Config.Params[0].Literal.(map[string]any)["items"].([]any)[0])
+}
